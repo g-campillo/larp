@@ -111,7 +111,23 @@ struct List {
     /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
     newer: [u32; 256],
-    /// Ours, after the console layout: memory handed out by
+    /// Words nothing of ours writes, behind the console layout up to
+    /// [`GUARD_END`], each zero from the list's making: what the title's
+    /// inlined code (or anything else) writes past `newer` lands here, and
+    /// a check at the list's reset and submission ([`check_guard`]) says
+    /// each word it finds not zero, and leaves it so. A write of zero is
+    /// not seen. The guard also moves our fields out of the way: such a
+    /// write no longer lands in them.
+    ///
+    /// Atomics, so `UnsafeCell`s: what the title writes here, through its
+    /// own pointer to the list between our calls, may land while a shared
+    /// reference to the list of ours lives, which an `UnsafeCell` allows. A
+    /// `&mut List` allows no write through another pointer while it lives:
+    /// one is made only at the list's reset and submission, when the title
+    /// neither records into the list nor writes it, and the guard is read
+    /// before it is made, through a place.
+    guard: [std::sync::atomic::AtomicU64; GUARD_WORDS],
+    /// Ours, after the guard: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
@@ -142,6 +158,83 @@ struct List {
     /// A line is of the calling file, which is not kept. A relaxed load and
     /// store per call: two threads at once may lose one.
     calls: std::sync::atomic::AtomicU64,
+}
+
+/// Where the console's list layout ends (`List::newer`'s end), and where
+/// the guard behind it does ([`List::guard`]): past where a header found
+/// damaged lay before the guard (list+0x1100), with room.
+const CONSOLE_END: usize = 0x960;
+const GUARD_END: usize = 0x1c00;
+const GUARD_WORDS: usize = (GUARD_END - CONSOLE_END) / 8;
+
+/// Scans the guard of title list `this` ([`List::guard`]) at `at` (its
+/// reset, its submission), through a place, before any `&mut List` is
+/// made: a word not zero was written by something else. What comes back
+/// is each such word's offset in the list, its value, and whether it was
+/// said now ([`guard_written`]); nothing is written.
+fn check_guard(this: This, at: &'static str) -> Vec<(usize, u64, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: one of our lists, which the caller has and which lives while
+    // this runs. Only its guard is referred to, atomics, through a place
+    // with no reference to the whole list made.
+    let guard = unsafe { &(*this.cast::<List>()).guard };
+    let mut written = 0;
+    for word in guard {
+        written |= word.load(Relaxed);
+    }
+    if written == 0 {
+        return Vec::new();
+    }
+    guard_written(this as usize, guard, at)
+}
+
+/// [`check_guard`] for a guard found written, of the list at `base`: the
+/// words not zero, each said once per offset in the process at error, with
+/// its value, the list's serial and last calls ([`list_line`]); their
+/// values are left in place.
+#[cold]
+#[inline(never)]
+fn guard_written(
+    base: usize,
+    guard: &[std::sync::atomic::AtomicU64; GUARD_WORDS],
+    at: &'static str,
+) -> Vec<(usize, u64, bool)> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// The guard's words said, a bit each.
+    static SAID: [AtomicU64; GUARD_WORDS.div_ceil(64)] = [const { AtomicU64::new(0) }; GUARD_WORDS.div_ceil(64)];
+    let mut written = Vec::new();
+    for (i, word) in guard.iter().enumerate() {
+        let value = word.load(Relaxed);
+        if value != 0 {
+            let new = SAID[i / 64].fetch_or(1 << (i % 64), Relaxed) & 1 << (i % 64) == 0;
+            written.push((CONSOLE_END + 8 * i, value, new));
+        }
+    }
+    if written.iter().any(|&(_, _, new)| new) {
+        tracing::error!("{}", guard_report(base, at, &written));
+    }
+    written
+}
+
+/// The report of the words of a guard found written ([`guard_written`]):
+/// a heading, a line per word said now, the list ([`list_line`]) and its
+/// layout ([`layout_line`]).
+fn guard_report(base: usize, at: &str, written: &[(usize, u64, bool)]) -> String {
+    use std::fmt::Write;
+    let new = written.iter().filter(|&&(_, _, new)| new).count();
+    let mut text = format!(
+        "command lists: words behind the console's list layout are not zero, found at {at} (words={} new={new}; said once per \
+         offset, values left in place)",
+        written.len()
+    );
+    for &(offset, value, _) in written.iter().filter(|&&(_, _, new)| new) {
+        let _ = write!(text, "\n  word: offset={offset:#x} value={value:#018x}");
+    }
+    text.push('\n');
+    text.push_str(&list_line(base));
+    text.push('\n');
+    text.push_str(&layout_line());
+    text
 }
 
 /// The lists [`new_list`] made and not yet dropped, by address, each with
@@ -201,12 +294,12 @@ pub(crate) fn containing(address: usize) -> Option<Found> {
 }
 
 /// A report's line of where a list's parts lie: its size, where the
-/// console's layout ends, and where our fields lie.
+/// console's layout and the guard end, and where our fields lie.
 pub(crate) fn layout_line() -> String {
     format!(
-        "  layout: list_bytes={:#x} console_end={:#x} uploads={:#x} host={:#x} state={:#x} calls={:#x}",
+        "  layout: list_bytes={:#x} console_end={CONSOLE_END:#x} guard_end={GUARD_END:#x} uploads={:#x} host={:#x} state={:#x} \
+         calls={:#x}",
         size_of::<List>(),
-        offset_of!(List, newer) + size_of::<[u32; 256]>(),
         offset_of!(List, uploads),
         offset_of!(List, host),
         offset_of!(List, state),
@@ -252,6 +345,30 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+// The guard lies right behind the console layout, to its end; every field of
+// ours lies past it.
+const _: () = assert!(offset_of!(List, newer) + size_of::<[u32; 256]>() == CONSOLE_END);
+const _: () = assert!(offset_of!(List, guard) == CONSOLE_END);
+const _: () = assert!(offset_of!(List, guard) + size_of::<[std::sync::atomic::AtomicU64; GUARD_WORDS]>() == GUARD_END);
+const _: () = {
+    let ours = [
+        offset_of!(List, uploads),
+        offset_of!(List, host),
+        offset_of!(List, state),
+        offset_of!(List, earlier),
+        offset_of!(List, gate),
+        offset_of!(List, taken),
+        offset_of!(List, worked),
+        offset_of!(List, syncs),
+        offset_of!(List, open_events),
+        offset_of!(List, calls),
+    ];
+    let mut i = 0;
+    while i < ours.len() {
+        assert!(ours[i] >= GUARD_END);
+        i += 1;
+    }
+};
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU. The caller's line is kept with the list's last calls
@@ -821,6 +938,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(fresh) = spare_list() else {
             continue;
         };
+        // Before the list is taken whole below.
+        check_guard(this, "its submission");
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -926,6 +1045,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let Some(fresh) = spare_list() else {
             continue;
         };
+        // Before the list is taken whole below.
+        check_guard(this, "its submission");
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -1036,6 +1157,7 @@ fn new_list(
         compute_root_headers: [0; 128],
         pipeline_shadow: [0; 8],
         newer: [0; 256],
+        guard: [const { std::sync::atomic::AtomicU64::new(0) }; GUARD_WORDS],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
@@ -1103,6 +1225,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    // Before the list is taken whole below.
+    check_guard(this, "its reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -3109,6 +3233,7 @@ mod pix_table_tests {
             compute_root_headers: [0; 128],
             pipeline_shadow: [0; 8],
             newer: [0; 256],
+            guard: [const { std::sync::atomic::AtomicU64::new(0) }; GUARD_WORDS],
             uploads: Default::default(),
             host: Some(host),
             state: Default::default(),
@@ -3255,6 +3380,45 @@ mod pix_table_tests {
         assert!(message.contains(&format!("\n  list: at={base:#x} serial=79 ")), "{message}");
         let stayed = list_of().state.lock().unwrap_or_else(|e| e.into_inner()).pipeline_for_test();
         assert_eq!(stayed, taken, "the state stays in the list");
+        drop(list);
+    }
+
+    /// Writes behind the console layout, where a header was found damaged
+    /// before the guard (list+0x1100) and past it, land in the guard: a
+    /// check says each once per offset, with its value, and a later check
+    /// finds it, not said again; nothing refills a word, its value stays in
+    /// place. A new list's guard is all zero.
+    #[test]
+    fn guard_says_a_write_behind_the_console_layout_and_leaves_it() {
+        let (host, _log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let word = |offset: usize| this.cast_mut().cast::<u8>().wrapping_add(offset).cast::<u64>();
+        let (first, second) = ((0x1100, 0x4142_4344_4546_4748), (0x1108, u64::MAX));
+        assert_eq!(check_guard(this, "a test"), [], "a new list's guard is zero");
+        // SAFETY: a word of the guard of the test's live list (0x960 to
+        // 0x1c00, on 8 bytes), written through `this` as the title writes,
+        // with no reference to the list live.
+        unsafe { word(first.0).write(first.1) };
+        assert_eq!(check_guard(this, "its submission"), [(first.0, first.1, true)], "said");
+        let found = check_guard(this, "a test");
+        assert_eq!(found, [(first.0, first.1, false)], "not said again, and left in place");
+        // SAFETY: as above.
+        unsafe { word(second.0).write(second.1) };
+        let found = [check_guard(this, "a test"), check_guard(this, "a test")];
+        assert_eq!(found[0], [(first.0, first.1, false), (second.0, second.1, true)]);
+        assert_eq!(found[1], [(first.0, first.1, false), (second.0, second.1, false)], "said once per offset");
+        // SAFETY: as above, read.
+        assert_eq!(unsafe { [word(first.0).read(), word(second.0).read()] }, [first.1, second.1], "left in place");
+        let base = this as usize;
+        let report = guard_report(base, "its reset", &found[0]);
+        let heading = "command lists: words behind the console's list layout are not zero, found at its reset (words=2 new=1;";
+        assert!(report.starts_with(heading), "{report}");
+        let said = "\n  word: offset=0x1108 value=0xffffffffffffffff\n";
+        assert!(report.contains(said) && !report.contains("offset=0x1100"), "{report}");
+        assert!(report.contains(&format!("\n  list: no live list made by the title holds {base:#x}\n")), "{report}");
+        assert!(report.contains("\n  layout: list_bytes=0x"), "{report}");
+        assert!(report.lines().all(|line| line.len() < 200), "{report}");
         drop(list);
     }
 
