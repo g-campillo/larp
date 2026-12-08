@@ -1021,10 +1021,12 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
+/// At the end of a run: the pipeline waits' and retention's totals are said
+/// (`make::say_totals`), the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    make::say_totals();
     blobs::end();
     blobs::save_created();
 }

@@ -519,3 +519,27 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// [`mesh_from_blob`] counts the mesh pipelines created with their blob,
+/// and nothing else. The only test that creates a mesh pipeline, so no
+/// other test moves this count; it does not use [`in_play`].
+#[test]
+fn mesh_from_blob_counts_only_mesh_pipelines_created_with_their_blob() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let make = |kind: &str| {
+        pipeline_in(Some(&store), PSO, kind, |_| Ok(Arc::<[u8]>::from(BLOB_A)), |pso| Ok(pso.clone())).unwrap();
+    };
+    let before = mesh_from_blob();
+    // No entry yet: compiled without one, not counted.
+    make("mesh");
+    assert_eq!(mesh_from_blob(), before);
+    // Its blob kept: a graphics pipeline created with it is not counted.
+    make("graphics");
+    assert_eq!(mesh_from_blob(), before);
+    // A mesh pipeline created with it is.
+    make("mesh");
+    let after = mesh_from_blob();
+    assert_eq!(after.n, before.n + 1);
+    assert!(after.total_ms >= before.total_ms && after.longest_ms >= before.longest_ms);
+}

@@ -667,6 +667,20 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
     (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
 }
 
+/// Mesh-stage pipelines created with their blob since the start, by any
+/// thread, with the time in the driver's creation call (in an [`InPlay`],
+/// though not only in play): read only, for the line at the end of a run
+/// (`super::make::say_totals`).
+pub(crate) fn mesh_from_blob() -> InPlay {
+    let mesh = KINDS.iter().position(|&k| k == "mesh").unwrap_or(KINDS.len() - 1);
+    let timed = &COUNTS.with_blob[mesh];
+    InPlay {
+        n: timed.n(),
+        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
+        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
+    }
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 

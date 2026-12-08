@@ -846,9 +846,29 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
+/// The part of [`BLOCKED_US`] added once the menu's hold was over (the
+/// wait's end judged by [`holding_input`], as the wait lines judge "in
+/// play"): the hold's own waits left out, so runs whose holds differ in
+/// length compare.
+static BLOCKED_IN_PLAY_US: AtomicU64 = AtomicU64::new(0);
+
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
+}
+
+/// Adds a wait of `us` to [`BLOCKED_US`], and to [`BLOCKED_IN_PLAY_US`]
+/// unless the title is `holding` at its menu.
+fn add_blocked(us: u64, holding: bool) {
+    add_blocked_to(us, holding, &BLOCKED_US, &BLOCKED_IN_PLAY_US);
+}
+
+/// [`add_blocked`] with its counters given.
+fn add_blocked_to(us: u64, holding: bool, total: &AtomicU64, in_play: &AtomicU64) {
+    total.fetch_add(us, Ordering::Relaxed);
+    if !holding {
+        in_play.fetch_add(us, Ordering::Relaxed);
+    }
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
@@ -913,12 +933,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    if long_in_play(waited, holding_input()) {
+    let holding = holding_input();
+    add_blocked(waited.as_micros() as u64, holding);
+    if long_in_play(waited, holding) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        let nth = LONG_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
@@ -964,6 +984,92 @@ const LONG_WAIT: Duration = Duration::from_millis(250);
 /// waits for the pipelines being made, and the count across the top says so).
 fn long_in_play(waited: Duration, holding: bool) -> bool {
     !holding && waited >= LONG_WAIT
+}
+
+/// Waits in [`wait_for`] said or not ([`long_in_play`]): the `nth` of the
+/// "waited for its pipeline in play" lines, and the count at the end of a
+/// run ([`say_totals`]).
+static LONG_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// What the report at the end of a run says ([`say_totals`]), for the whole
+/// run, the menu's hold included, unless a name says `in_play` (after the
+/// hold): the long waits ([`LONG_WAITS`], in play only), the time title
+/// threads were blocked in pipeline waits ([`BLOCKED_US`]) and the part of
+/// it after the hold ([`BLOCKED_IN_PLAY_US`]), the pipelines title threads
+/// that waited created from their blob and compiled
+/// (`super::blobs::in_play_counts`, the hold included despite the name), the
+/// graphics pipelines kept for draws ([`KEPT_FOR_DRAWS`]) and the
+/// mesh-stage pipelines created from their blob by any thread
+/// (`super::blobs::mesh_from_blob`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Totals {
+    long_waits: u64,
+    blocked_ms: f64,
+    blocked_in_play_ms: f64,
+    from_blob: super::blobs::InPlay,
+    compiled: super::blobs::InPlay,
+    kept_for_draws: u64,
+    mesh_from_blob: super::blobs::InPlay,
+}
+
+impl Totals {
+    fn now() -> Totals {
+        let (from_blob, compiled) = super::blobs::in_play_counts();
+        Totals {
+            long_waits: LONG_WAITS.load(Ordering::Relaxed),
+            blocked_ms: blocked_ms(),
+            blocked_in_play_ms: BLOCKED_IN_PLAY_US.load(Ordering::Relaxed) as f64 / 1e3,
+            from_blob,
+            compiled,
+            kept_for_draws: KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            mesh_from_blob: super::blobs::mesh_from_blob(),
+        }
+    }
+}
+
+// A heading and `name=value` lines indented two spaces, each well under 200
+// characters (`larp_core::logging`), with the wait lines' field names where
+// they print the same counter, so that one parse reads both.
+impl std::fmt::Display for Totals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Totals { long_waits, blocked_ms, blocked_in_play_ms, from_blob, compiled, kept_for_draws, mesh_from_blob } =
+            self;
+        writeln!(f, "pipelines: totals at the end of the run")?;
+        writeln!(
+            f,
+            "  title threads' pipeline waits: long_waits_in_play={long_waits} blocked_ms_total={blocked_ms:.3} \
+             blocked_ms_in_play={blocked_in_play_ms:.3} created_in_play={}",
+            from_blob.n + compiled.n
+        )?;
+        writeln!(
+            f,
+            "  of those created, from their blob: created_in_play_from_blob={} from_blob_driver_ms={:.1} \
+             from_blob_longest_ms={:.1}",
+            from_blob.n, from_blob.total_ms, from_blob.longest_ms
+        )?;
+        writeln!(
+            f,
+            "  of those created, compiled: created_in_play_compiled={} compiled_driver_ms={:.1} \
+             compiled_longest_ms={:.1}",
+            compiled.n, compiled.total_ms, compiled.longest_ms
+        )?;
+        writeln!(f, "  graphics pipelines kept: kept_for_draws={kept_for_draws}")?;
+        write!(
+            f,
+            "  mesh-stage pipelines created from their blob by any thread: mesh_from_blob={} \
+             mesh_from_blob_driver_ms={:.1} mesh_from_blob_longest_ms={:.1}",
+            mesh_from_blob.n, mesh_from_blob.total_ms, mesh_from_blob.longest_ms
+        )
+    }
+}
+
+/// At the end of a run (`super::save_pipeline_cache`): the pipeline waits'
+/// and retention's totals in one info report ([`Totals`]). The wait lines
+/// say them only at a long wait in play, only the first 16 and then at
+/// powers of two, and the "all made" and episode lines are debug, which a
+/// release build does not log: a run with no long wait said nothing of them.
+pub(crate) fn say_totals() {
+    tracing::info!("{}", Totals::now());
 }
 
 /// Ends the episode if no wait is under way and the last ended a second
@@ -1225,7 +1331,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    add_blocked(whole.as_micros() as u64, holding_input());
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1792,7 +1898,7 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    add_blocked(whole.as_micros() as u64, holding_input());
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2862,6 +2968,105 @@ mod tests {
         assert!(!flushed(0, Duration::from_millis(500), s(120)));
         assert!(flushed(0, s(1), s(120)));
         assert!(flushed(0, s(0), s(0)));
+    }
+
+    /// The report at the end of a run says every counter, with the wait
+    /// lines' field names, and says them at zero too: a run with no long
+    /// wait still has its totals in the log. No line much past 200
+    /// characters (`larp_core::logging`), even with every count far past a
+    /// day's play.
+    #[test]
+    fn the_totals_at_the_end_of_a_run_say_every_counter() {
+        use super::super::blobs::InPlay;
+        let none = InPlay { n: 0, total_ms: 0.0, longest_ms: 0.0 };
+        let totals = Totals {
+            long_waits: 32,
+            blocked_ms: 26_326.8124,
+            blocked_in_play_ms: 19_159.1004,
+            from_blob: InPlay { n: 444, total_ms: 17_167.73, longest_ms: 804.21 },
+            compiled: InPlay { n: 2, total_ms: 610.0, longest_ms: 400.04 },
+            kept_for_draws: 4_577,
+            mesh_from_blob: InPlay { n: 6_530, total_ms: 61_500.0, longest_ms: 12.06 },
+        };
+        assert_eq!(
+            totals.to_string(),
+            "pipelines: totals at the end of the run\n  \
+             title threads' pipeline waits: long_waits_in_play=32 blocked_ms_total=26326.812 \
+             blocked_ms_in_play=19159.100 created_in_play=446\n  \
+             of those created, from their blob: created_in_play_from_blob=444 from_blob_driver_ms=17167.7 \
+             from_blob_longest_ms=804.2\n  \
+             of those created, compiled: created_in_play_compiled=2 compiled_driver_ms=610.0 \
+             compiled_longest_ms=400.0\n  \
+             graphics pipelines kept: kept_for_draws=4577\n  \
+             mesh-stage pipelines created from their blob by any thread: mesh_from_blob=6530 \
+             mesh_from_blob_driver_ms=61500.0 mesh_from_blob_longest_ms=12.1"
+        );
+        let quiet = Totals {
+            long_waits: 0,
+            blocked_ms: 0.0,
+            blocked_in_play_ms: 0.0,
+            from_blob: none,
+            compiled: none,
+            kept_for_draws: 0,
+            mesh_from_blob: none,
+        };
+        assert_eq!(
+            quiet.to_string(),
+            "pipelines: totals at the end of the run\n  \
+             title threads' pipeline waits: long_waits_in_play=0 blocked_ms_total=0.000 \
+             blocked_ms_in_play=0.000 created_in_play=0\n  \
+             of those created, from their blob: created_in_play_from_blob=0 from_blob_driver_ms=0.0 \
+             from_blob_longest_ms=0.0\n  \
+             of those created, compiled: created_in_play_compiled=0 compiled_driver_ms=0.0 \
+             compiled_longest_ms=0.0\n  \
+             graphics pipelines kept: kept_for_draws=0\n  \
+             mesh-stage pipelines created from their blob by any thread: mesh_from_blob=0 \
+             mesh_from_blob_driver_ms=0.0 mesh_from_blob_longest_ms=0.0"
+        );
+        let huge = InPlay { n: 9_999_999, total_ms: 999_999_999.9, longest_ms: 99_999_999.9 };
+        let most = Totals {
+            long_waits: 9_999_999,
+            blocked_ms: 9_999_999_999.999,
+            blocked_in_play_ms: 9_999_999_999.999,
+            from_blob: huge,
+            compiled: huge,
+            kept_for_draws: 9_999_999,
+            mesh_from_blob: huge,
+        };
+        for line in most.to_string().lines() {
+            assert!(line.len() <= 200, "{} characters: {line}", line.len());
+        }
+    }
+
+    /// The blocked time after the menu's hold leaves the hold's waits out;
+    /// the total has both.
+    #[test]
+    fn blocked_time_in_play_leaves_out_the_hold() {
+        let [total, in_play] = [AtomicU64::new(0), AtomicU64::new(0)];
+        add_blocked_to(7_000, true, &total, &in_play);
+        assert_eq!((total.load(Ordering::Relaxed), in_play.load(Ordering::Relaxed)), (7_000, 0));
+        add_blocked_to(11_000, false, &total, &in_play);
+        assert_eq!((total.load(Ordering::Relaxed), in_play.load(Ordering::Relaxed)), (18_000, 11_000));
+    }
+
+    /// [`Totals::now`] reads the counters the report names. No other test
+    /// writes [`LONG_WAITS`] or [`KEPT_FOR_DRAWS`] (only `wait_for` and
+    /// `Pending::make` do), so their steps here are exact; the frame budget
+    /// test adds to the blocked time too, so that is only at least. The
+    /// in-play creations are not checked here: the blobs' in-play test
+    /// counts those exactly, and adding to them here would race it.
+    #[test]
+    fn the_totals_read_their_counters() {
+        let before = Totals::now();
+        LONG_WAITS.fetch_add(3, Ordering::Relaxed);
+        KEPT_FOR_DRAWS.fetch_add(5, Ordering::Relaxed);
+        add_blocked_to(7_000, false, &BLOCKED_US, &BLOCKED_IN_PLAY_US);
+        add_blocked_to(11_000, true, &BLOCKED_US, &BLOCKED_IN_PLAY_US);
+        let after = Totals::now();
+        assert_eq!(after.long_waits - before.long_waits, 3);
+        assert_eq!(after.kept_for_draws - before.kept_for_draws, 5);
+        assert!(after.blocked_ms - before.blocked_ms >= 18.0, "{before:?} {after:?}");
+        assert!(after.blocked_in_play_ms - before.blocked_in_play_ms >= 7.0, "{before:?} {after:?}");
     }
 
     #[test]
