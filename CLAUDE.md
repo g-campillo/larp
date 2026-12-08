@@ -38,7 +38,7 @@ If something here seems to conflict with `AGENTS.md`, point it out instead of si
 | Branch                        | Purpose                                                                         |
 |-------------------------------|---------------------------------------------------------------------------------|
 | `main`                        | Exact mirror of `upstream/main`. Only ever fast-forwarded; never commit to it.  |
-| `personal`                    | Our main line. All our work lands here, and upstream updates are merged into it. |
+| `personal`                    | Our main line and the fork's default branch on GitHub. All our work lands here, and upstream updates are merged into it. |
 | `feat/<topic>`, `fix/<topic>` | Short-lived branches for one piece of work, branched from `personal`.           |
 
 `rerere.enabled` is on, so git reuses conflict resolutions it has already recorded.
