@@ -193,9 +193,25 @@ pub(crate) fn containing(address: usize) -> Option<Found> {
     // SAFETY: a list in `LIVE`, which it leaves at its drop under the lock
     // held here, before its memory is freed: it is allocated until this
     // returns. Of it only `calls` is read, an atomic, through a place with
-    // no reference to the list made.
+    // no reference to the whole list made. A caller may hold the list
+    // meanwhile (a submission holds it as `&mut List` while it checks the
+    // draw state's bits, [`take_state`]); none writes `calls` through it.
     let calls = unsafe { (*(&raw const (*(base as *const List)).calls)).load(Relaxed) };
     Some(Found { base, serial, calls })
+}
+
+/// A report's line of where a list's parts lie: its size, where the
+/// console's layout ends, and where our fields lie.
+pub(crate) fn layout_line() -> String {
+    format!(
+        "  layout: list_bytes={:#x} console_end={:#x} uploads={:#x} host={:#x} state={:#x} calls={:#x}",
+        size_of::<List>(),
+        offset_of!(List, newer) + size_of::<[u32; 256]>(),
+        offset_of!(List, uploads),
+        offset_of!(List, host),
+        offset_of!(List, state),
+        offset_of!(List, calls),
+    )
 }
 
 /// A report's line naming the list that holds `address` ([`containing`],
@@ -239,7 +255,8 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU. The caller's line is kept with the list's last calls
-/// ([`List::calls`]).
+/// ([`List::calls`]); in diagnostics builds the state's bits are checked
+/// before and after `f` ([`crate::draw::State::check_seen`]).
 #[track_caller]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
@@ -247,7 +264,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    state.check_seen("the start of a list call");
+    f(list, &mut state);
+    #[cfg(feature = "diagnostics")]
+    state.check_seen("the end of a list call");
+    drop(state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -808,8 +831,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = take_state(list, spare_state());
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -849,6 +871,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
+}
+
+/// Takes title list `list`'s draw state for its submission ([`detach`],
+/// [`detach_parts`]), leaving `spare`, under the lock the move takes
+/// anyway. The state's bits are checked first
+/// ([`crate::draw::State::check_seen`]), while the state is still in the
+/// list, so that a report finds the list ([`containing`]).
+fn take_state(list: &List, spare: crate::draw::State) -> crate::draw::State {
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.check_seen("its list's submission");
+    std::mem::replace(&mut *state, spare)
 }
 
 /// A submission takes `host`, the first host list of title list `list`:
@@ -902,8 +935,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = take_state(list, spare_state());
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -3166,6 +3198,89 @@ mod pix_table_tests {
         drop(list);
         assert!(containing(base).is_none(), "a dropped list leaves");
         assert_eq!(list_line(base), format!("  list: no live list made by the title holds {base:#x}"));
+    }
+
+    /// A report of a draw state's bits gives where the state lies in the
+    /// list that holds it, and names the list.
+    #[test]
+    fn seen_report_names_the_list_that_holds_the_state() {
+        let (host, _log) = mock_host_list();
+        let list = test_list(host);
+        let base = std::ptr::from_ref::<List>(&list) as usize;
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((base, 78));
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        let at = std::ptr::from_ref::<crate::draw::State>(&state) as usize;
+        let report = state.seen_report_for_test();
+        drop(state);
+        let placed = format!("\n  state: at={at:#x} (list+{:#x}) bytes=", at - base);
+        assert!(report.contains(&placed), "{placed}\n{report}");
+        assert!(report.contains(&format!("\n  list: at={base:#x} serial=78 last_calls=[0, 0, 0, 0] (")), "{report}");
+        assert!(report.contains(&format!("\n  layout: list_bytes={:#x} ", size_of::<List>())), "{report}");
+        assert!(report.lines().all(|line| line.len() < 200), "{report}");
+        drop(list);
+    }
+
+    /// A submission checks the draw state's bits as it takes the state,
+    /// while the state is still in the list: a healthy state is taken and
+    /// the spare left; with `read.set`'s header the drained vector's, the
+    /// check panics with the report, which names the list, and the state
+    /// stays. (The rest of the submission needs a host device, for the
+    /// closed host list it leaves the list.)
+    #[test]
+    fn submission_checks_the_state_in_the_list() {
+        let (host, _log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let base = this as usize;
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((base, 79));
+        // SAFETY: the test's list, reached through `this` alone from here on.
+        let list_of = || unsafe { &*this.cast::<List>() };
+        let mut spare = crate::draw::State::default();
+        spare.set_pipeline(std::ptr::without_provenance(0x40));
+        drop(take_state(list_of(), spare));
+        let taken = list_of().state.lock().unwrap_or_else(|e| e.into_inner()).pipeline_for_test();
+        assert_eq!(taken, 0x40, "the spare is left");
+        // SAFETY: only the bits' words are read until its own go back: the
+        // check panics before anything uses them.
+        let kept = unsafe { list_of().state.lock().unwrap_or_else(|e| e.into_inner()).damage_read_set() };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(take_state(list_of(), crate::draw::State::default()))
+        }));
+        // SAFETY: the words `damage_read_set` gave.
+        unsafe { list_of().state.lock().unwrap_or_else(|e| e.into_inner()).restore_read_set(kept) };
+        let message = caught.expect_err("the drained vector's header is fatal");
+        let message = message.downcast_ref::<String>().expect("a formatted panic");
+        assert!(message.contains("), found at its list's submission\n"), "{message}");
+        assert!(message.contains("\n  read.set: ptr=0x0 len=18446744073709551615 cap="), "{message}");
+        assert!(message.contains(&format!("\n  list: at={base:#x} serial=79 ")), "{message}");
+        let stayed = list_of().state.lock().unwrap_or_else(|e| e.into_inner()).pipeline_for_test();
+        assert_eq!(stayed, taken, "the state stays in the list");
+        drop(list);
+    }
+
+    /// In diagnostics builds a list call checks the draw state's bits
+    /// before `f` runs: with `read.set`'s header the drained vector's, the
+    /// call panics with the report before `f`.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn list_call_checks_the_state_first() {
+        let (host, _log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        // SAFETY: the test's list, reached through `this` alone from here on.
+        let state = || unsafe { &(*this.cast::<List>()).state };
+        // SAFETY: only the bits' words are read until its own go back: the
+        // check panics before anything uses them.
+        let kept = unsafe { state().lock().unwrap_or_else(|e| e.into_inner()).damage_read_set() };
+        let mut ran = false;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_state(this, |_, _| ran = true)));
+        // SAFETY: the words `damage_read_set` gave.
+        unsafe { state().lock().unwrap_or_else(|e| e.into_inner()).restore_read_set(kept) };
+        let message = caught.expect_err("the drained vector's header is fatal");
+        let message = message.downcast_ref::<String>().expect("a formatted panic");
+        assert!(message.contains("), found at the start of a list call\n"), "{message}");
+        assert!(!ran, "the check comes before the call");
+        drop(list);
     }
 
     #[test]

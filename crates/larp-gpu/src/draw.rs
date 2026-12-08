@@ -824,6 +824,156 @@ impl Drop for State {
 }
 
 impl State {
+    /// Checks the headers of its bits' vectors ([`Seen::check`]) at `at`
+    /// (a bind, its clear, its list's submission; in diagnostics builds the
+    /// start and end of a list call): one that no vector has was written by
+    /// something else, and is said ([`State::seen_damaged`]) before anything
+    /// here uses it.
+    #[inline]
+    pub(crate) fn check_seen(&self, at: &'static str) {
+        if let Some(found) = self.seen.check() {
+            self.seen_damaged(at, found);
+        }
+    }
+
+    /// Says `found`, found at `at` ([`State::seen_report`]). Panics if a
+    /// header's next use would reach memory not its own; otherwise says it
+    /// at error, once per header, and returns whether it did, and the caller
+    /// goes on.
+    #[cold]
+    #[inline(never)]
+    fn seen_damaged(&self, at: &'static str, found: SeenFinding) -> bool {
+        use std::sync::atomic::AtomicU16;
+        /// The headers said, a bit each ([`Seen::NAMES`]).
+        static SAID: AtomicU16 = AtomicU16::new(0);
+        if found.fatal != 0 {
+            panic!("{}", self.seen_report(at, found));
+        }
+        if SAID.fetch_or(found.bad, Ordering::Relaxed) & found.bad == found.bad {
+            return false;
+        }
+        tracing::error!("{} (said once per header)", self.seen_report(at, found));
+        true
+    }
+
+    /// The report of `found`, found at `at`: a heading, then a line per
+    /// header of its bits' vectors ([`header_line`]: its words, where it
+    /// lies, in the title's list that holds the state if one does), the
+    /// rest of its bits, where the state lies, the list
+    /// ([`crate::list::containing`]), the list's layout and the thread. Of
+    /// the headers only their words are read.
+    fn seen_report(&self, at: &'static str, found: SeenFinding) -> String {
+        use std::fmt::Write;
+        let seen = &self.seen;
+        let state = std::ptr::from_ref(self) as usize;
+        let list = crate::list::containing(state);
+        let place = |address: usize| match &list {
+            Some(list) => format!("{address:#x} (list+{:#x})", address - list.base),
+            None => format!("{address:#x}"),
+        };
+        let mut text = format!(
+            "draw state: its bits hold vector headers that no vector has (headers={} of 14), found at {at}",
+            found.bad.count_ones()
+        );
+        for (i, (address, header)) in seen.headers().into_iter().enumerate() {
+            text.push('\n');
+            text.push_str(&header_line(Seen::NAMES[i], &place(address), header, Seen::layout(i)));
+        }
+        let _ = write!(
+            text,
+            "\n  seen: live={} host_list={} refresh={} textures={} opened={}\n  emptied: buffers={} textures={} objects={}",
+            seen.live,
+            seen.list,
+            seen.refresh,
+            seen.textures,
+            seen.opened,
+            seen.buffers_emptied,
+            seen.textures_emptied,
+            seen.objects_emptied,
+        );
+        let _ = write!(
+            text,
+            "\n  state: at={} bytes={} seen_at={} seen_bytes={}",
+            place(state),
+            size_of::<State>(),
+            place(std::ptr::from_ref(seen) as usize),
+            size_of::<Seen>(),
+        );
+        text.push('\n');
+        match &list {
+            Some(list) => text.push_str(&list.line()),
+            None => text.push_str(&crate::list::list_line(state)),
+        }
+        text.push('\n');
+        text.push_str(&crate::list::layout_line());
+        let thread = std::thread::current();
+        let _ = write!(text, "\n  thread: name={} id={:?}", thread.name().unwrap_or("none"), thread.id());
+        text
+    }
+
+    /// [`State::seen_report`] as if `read.set`'s header were found, for the
+    /// list's tests of what it says of the list that holds a state.
+    #[cfg(test)]
+    pub(crate) fn seen_report_for_test(&self) -> String {
+        self.seen_report("a test", SeenFinding { bad: 1 << 3, fatal: 0 })
+    }
+
+    /// The pipeline the title set ([`State::set_pipeline`]), for the list's
+    /// tests of which state a list holds.
+    #[cfg(test)]
+    pub(crate) fn pipeline_for_test(&self) -> usize {
+        self.pipeline
+    }
+
+    /// Puts the header of the drained vector (pointer 0, length
+    /// `usize::MAX`) in its bits' `read.set` and gives back the words it
+    /// held, for tests of the checks' call sites ([`State::check_seen`]).
+    ///
+    /// # Safety
+    ///
+    /// As [`put_words`]: until [`State::restore_read_set`] puts its words
+    /// back, nothing may use or drop `read.set` as a vector.
+    #[cfg(test)]
+    pub(crate) unsafe fn damage_read_set(&mut self) -> [usize; 3] {
+        let kept = vec_words(&self.seen.read.set);
+        let mut drained = kept;
+        let [ptr, len, _] = vec_order();
+        (drained[ptr], drained[len]) = (0, usize::MAX);
+        // SAFETY: the caller's.
+        unsafe { put_words(&mut self.seen.read.set, drained) };
+        kept
+    }
+
+    /// Puts back the words of `read.set`'s header that
+    /// [`State::damage_read_set`] gave.
+    ///
+    /// # Safety
+    ///
+    /// `words` are the ones it gave, for this state.
+    #[cfg(test)]
+    pub(crate) unsafe fn restore_read_set(&mut self, words: [usize; 3]) {
+        // SAFETY: the vector's own words, the caller's.
+        unsafe { put_words(&mut self.seen.read.set, words) };
+    }
+}
+
+/// Puts `words` in `v`'s header, in the order they lie in it
+/// ([`vec_words`]), for tests of the checks.
+///
+/// # Safety
+///
+/// Until `v`'s own words are put back, nothing may read, use or drop `v`
+/// as a vector (only its words may be read, [`vec_words`]): it may hold a
+/// header no vector has.
+#[cfg(test)]
+unsafe fn put_words<T>(v: &mut Vec<T>, words: [usize; 3]) {
+    // SAFETY: `v` is a live vector of three words, aligned for a word
+    // ([`vec_words`]), so the write is in bounds and aligned; the caller
+    // keeps it from being used as a vector until its own words are back.
+    unsafe { std::ptr::from_mut(v).cast::<[usize; 3]>().write(words) }
+}
+
+impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -1658,6 +1808,73 @@ impl Bits {
         for at in self.set.drain(..) {
             self.words[at as usize] = 0;
         }
+    }
+}
+
+/// What a check of a draw state's bits found ([`Seen::check`]): a bit per
+/// header of [`Seen::NAMES`] that no vector has, and of those, a bit per
+/// header whose next use reaches memory not its own ([`Header::verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeenFinding {
+    bad: u16,
+    fatal: u16,
+}
+
+impl Seen {
+    /// Its bits' vectors, in the order of [`Seen::bits`]: each bits' words,
+    /// then the numbers of those set.
+    const NAMES: [&str; 14] = [
+        "named.words",
+        "named.set",
+        "read.words",
+        "read.set",
+        "write.words",
+        "write.set",
+        "texture.words",
+        "texture.set",
+        "owned_read.words",
+        "owned_read.set",
+        "owned_write.words",
+        "owned_write.set",
+        "object_read.words",
+        "object_read.set",
+    ];
+
+    fn bits(&self) -> [&Bits; 7] {
+        [&self.named, &self.read, &self.write, &self.texture, &self.owned_read, &self.owned_write, &self.object_read]
+    }
+
+    /// Its bits' vectors' headers ([`Header::of`]) and the addresses they
+    /// lie at, in the order of [`Seen::NAMES`].
+    fn headers(&self) -> [(usize, Header); 14] {
+        let mut headers = [(0, Header { ptr: 0, len: 0, cap: 0 }); 14];
+        for (i, bits) in self.bits().into_iter().enumerate() {
+            headers[2 * i] = (std::ptr::from_ref(&bits.words) as usize, Header::of(&bits.words));
+            headers[2 * i + 1] = (std::ptr::from_ref(&bits.set) as usize, Header::of(&bits.set));
+        }
+        headers
+    }
+
+    /// The layout of the elements of the vector `i` of [`Seen::NAMES`].
+    const fn layout(i: usize) -> std::alloc::Layout {
+        if i % 2 == 0 { std::alloc::Layout::new::<u64>() } else { std::alloc::Layout::new::<u32>() }
+    }
+
+    /// Checks its bits' vectors' headers, read as raw words ([`Header`]):
+    /// none if each is one a vector can have, as every vector safe code
+    /// makes is ([`Header::verdict`]). Fourteen headers, each test made,
+    /// with no branch between them.
+    #[inline(never)]
+    fn check(&self) -> Option<SeenFinding> {
+        let order = vec_order();
+        let (mut bad, mut fatal) = (0u16, 0u16);
+        for (i, bits) in self.bits().into_iter().enumerate() {
+            let (words_bad, words_fatal) = Header::in_order(&bits.words, order).verdict(Seen::layout(0));
+            let (set_bad, set_fatal) = Header::in_order(&bits.set, order).verdict(Seen::layout(1));
+            bad |= (u16::from(words_bad) | u16::from(set_bad) << 1) << (2 * i);
+            fatal |= (u16::from(words_fatal) | u16::from(set_fatal) << 1) << (2 * i);
+        }
+        (bad != 0).then_some(SeenFinding { bad, fatal })
     }
 }
 
@@ -2725,9 +2942,11 @@ impl State {
     /// back first, as [`Drop`] does, then each field in the order of its
     /// declaration, the order they were dropped in (what the slots showed,
     /// `held`, the state's place in the order of lists and the root slots'
-    /// copies, goes after the slots).
+    /// copies, goes after the slots). Its bits are checked first
+    /// ([`State::check_seen`]): clearing them drains their vectors.
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
+        self.check_seen("its clear");
         let State {
             hud_radar_group,
             pipeline,
@@ -3703,9 +3922,11 @@ impl State {
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
+    /// could not be given a view. The state's bits are checked first
+    /// ([`State::check_seen`]), once per draw or dispatch.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        self.check_seen("a bind");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -8441,22 +8662,6 @@ mod tests {
         forget_heap_at(kept);
     }
 
-    /// Puts `words` in `v`'s header, in the order they lie in it
-    /// ([`vec_words`]).
-    ///
-    /// # Safety
-    ///
-    /// Until `v`'s own words are put back, nothing may read, use or drop
-    /// `v` as a vector (only its words may be read, [`vec_words`]): it may
-    /// hold a header no vector has.
-    unsafe fn put_words<T>(v: &mut Vec<T>, words: [usize; 3]) {
-        // SAFETY: `v` is a live vector of three words, aligned for a word
-        // ([`vec_words`]), so the write is in bounds and aligned; the
-        // caller keeps it from being used as a vector until its own words
-        // are back.
-        unsafe { std::ptr::from_mut(v).cast::<[usize; 3]>().write(words) }
-    }
-
     /// The places of a vector's pointer, length and room, found once from
     /// a vector of zero-sized elements, are where vectors of the elements
     /// the checks read hold them, allocated or not.
@@ -8622,6 +8827,96 @@ mod tests {
             std::ptr::from_ref(&built.records) as usize
         );
         assert!(message.contains(&line), "{line}\n{message}");
+    }
+
+    /// The line a report gives of a header that reaches memory not its own.
+    fn fatal_line<T>(name: &str, v: &Vec<T>, ptr: usize, len: usize) -> String {
+        format!(
+            "\n  {name}: ptr={ptr:#x} len={len} cap={} at={:#x} (no vector has this header; its next use reaches memory not its own)\n",
+            v.capacity(),
+            std::ptr::from_ref(v) as usize
+        )
+    }
+
+    /// A draw state's bits in use pass the check, emptied too. With the
+    /// header of the drained vector (pointer 0, length `usize::MAX`) put in
+    /// `read.set`'s words, the check finds that header, and it alone, as
+    /// fatal, and the report gives it with those words, where it lies, and
+    /// it alone as one no vector has. Its own words go back before it is
+    /// used.
+    #[test]
+    fn seen_header_written_as_drained_is_found() {
+        let mut state = State::default();
+        assert_eq!(state.seen.check(), None, "new bits");
+        for n in [0, 5, 700, 64 * 1000] {
+            state.seen.read.set(n);
+            state.seen.owned_write.set(n);
+        }
+        assert_eq!(state.seen.check(), None, "bits in use");
+        state.seen.owned_write.clear();
+        assert_eq!(state.seen.check(), None, "bits emptied");
+        // SAFETY: only the bits' words are read until its own go back.
+        let kept = unsafe { state.damage_read_set() };
+        let found = state.seen.check();
+        let report = found.map(|found| state.seen_report("a test", found));
+        // SAFETY: the words `damage_read_set` gave.
+        unsafe { state.restore_read_set(kept) };
+        assert_eq!(found, Some(SeenFinding { bad: 1 << 3, fatal: 1 << 3 }));
+        let report = report.expect("a finding");
+        let line = fatal_line("read.set", &state.seen.read.set, 0, usize::MAX);
+        assert!(report.contains(&line), "{line}\n{report}");
+        assert_eq!(report.matches("(no vector has this header").count(), 1, "{report}");
+        let heading = "draw state: its bits hold vector headers that no vector has (headers=1 of 14), found at a test\n";
+        assert!(report.starts_with(heading), "{report}");
+        assert!(report.contains(&format!("\n  list: no live list made by the title holds {:#x}\n", std::ptr::from_ref(&state) as usize)));
+        assert!(report.lines().all(|line| line.len() < 200), "{report}");
+        assert!(state.seen.read.test(700), "its bits as they were");
+    }
+
+    /// A state's clear checks its bits before it drains them: with
+    /// `read.set`'s header the drained vector's, the clear panics with the
+    /// report before it changes anything. Its own words go back before the
+    /// vector is used.
+    #[test]
+    fn state_clear_checks_its_bits_first() {
+        let mut state = State::default();
+        state.seen.read.set(700);
+        state.clear();
+        assert!(!state.seen.read.test(700), "a clear empties the bits");
+        state.seen.read.set(700);
+        // SAFETY: only the bits' words are read until its own go back: the
+        // clear panics at its check, before it uses them.
+        let kept = unsafe { state.damage_read_set() };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.clear()));
+        // SAFETY: the words `damage_read_set` gave.
+        unsafe { state.restore_read_set(kept) };
+        let message = caught.expect_err("the drained vector's header is fatal");
+        let message = message.downcast_ref::<String>().expect("a formatted panic");
+        assert!(message.contains("), found at its clear\n"), "{message}");
+        let line = fatal_line("read.set", &state.seen.read.set, 0, usize::MAX);
+        assert!(message.contains(&line), "{line}\n{message}");
+        assert!(state.seen.read.test(700), "the clear changed nothing");
+    }
+
+    /// A header no vector has that reaches nothing at its next use (all
+    /// zero, in `write.words`) is found, not as fatal: said once, and the
+    /// check's caller goes on. Its own words go back before it is used.
+    #[test]
+    fn seen_header_that_reaches_nothing_is_said_once() {
+        let mut state = State::default();
+        state.seen.write.set(3);
+        let kept = vec_words(&state.seen.write.words);
+        // SAFETY: only the bits' words are read until its own go back.
+        unsafe { put_words(&mut state.seen.write.words, [0; 3]) };
+        let found = state.seen.check();
+        let said = found.map(|found| state.seen_damaged("a test", found));
+        state.check_seen("a test");
+        let again = found.map(|found| state.seen_damaged("a test", found));
+        // SAFETY: the vector's own words.
+        unsafe { put_words(&mut state.seen.write.words, kept) };
+        assert_eq!(found, Some(SeenFinding { bad: 1 << 4, fatal: 0 }));
+        assert_eq!((said, again), (Some(true), Some(false)), "said once");
+        assert!(state.seen.write.test(3));
     }
 }
 
