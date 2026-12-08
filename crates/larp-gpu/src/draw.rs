@@ -1069,6 +1069,254 @@ impl SlotTable {
     }
 }
 
+/// A vector's header as its three words hold it: where its elements are,
+/// how many there are, and room for how many ([`Header::of`]). For checks
+/// and reports of memory that something else may have written: nothing it
+/// points at is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Header {
+    ptr: usize,
+    len: usize,
+    cap: usize,
+}
+
+/// The three words of `v`'s header, in the order they lie in it.
+fn vec_words<T>(v: &Vec<T>) -> [usize; 3] {
+    const { assert!(size_of::<Vec<T>>() == 3 * size_of::<usize>()) };
+    let words = std::ptr::from_ref(v).cast::<usize>();
+    // SAFETY: `words` points at `v`, a live `Vec<T>` that the caller's
+    // shared reference keeps from being moved, dropped or written by safe
+    // code meanwhile. It is three words long (the assert above) and aligned
+    // for a word (it holds its length, a `usize`), so the three reads are in
+    // bounds and aligned. Its pointer, length and room are a word each with
+    // no padding between them, so every byte read is initialised. Each word
+    // is read as an integer (a pointer's bytes so read give its address,
+    // without its provenance) and volatile, so the compiler cannot take
+    // what it reads as a vector's (a pointer never null, a length within
+    // its room) and drop the tests made of it. No reference to the elements
+    // is made and nothing the pointer names is read.
+    unsafe { [words.read_volatile(), words.add(1).read_volatile(), words.add(2).read_volatile()] }
+}
+
+/// Where a `Vec`'s pointer, length and room lie in its header, as the
+/// places of its words ([`vec_words`]; the order is not specified). Found
+/// once, from a vector of five zero-sized elements: it allocates nothing,
+/// and its pointer (their alignment, 1) and its length (5) are two words
+/// that differ; room is the third.
+fn vec_order() -> [usize; 3] {
+    static ORDER: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
+    *ORDER.get_or_init(|| {
+        let probe = vec![(); 5];
+        let words = vec_words(&probe);
+        let place = |value: usize| {
+            let mut found = (0..3).filter(|&i| words[i] == value);
+            match (found.next(), found.next()) {
+                (Some(i), None) => Some(i),
+                _ => None,
+            }
+        };
+        match (place(probe.as_ptr() as usize), place(probe.len())) {
+            (Some(ptr), Some(len)) => [ptr, len, 3 - ptr - len],
+            _ => panic!("vector headers: a Vec<()> of length 5 holds words={words:?}; its pointer and length are not told apart"),
+        }
+    })
+}
+
+impl Header {
+    /// `v`'s header ([`vec_words`], [`vec_order`]).
+    fn of<T>(v: &Vec<T>) -> Header {
+        Header::in_order(v, vec_order())
+    }
+
+    /// `v`'s header, given where its words lie ([`vec_order`]): for checks
+    /// that read many headers and look the order up once. Each word is
+    /// read at its place, as [`vec_words`] reads them.
+    #[inline]
+    fn in_order<T>(v: &Vec<T>, [ptr, len, cap]: [usize; 3]) -> Header {
+        const { assert!(size_of::<Vec<T>>() == 3 * size_of::<usize>()) };
+        assert!(ptr < 3 && len < 3 && cap < 3, "vector headers: places={:?} past a header's three words", [ptr, len, cap]);
+        let words = std::ptr::from_ref(v).cast::<usize>();
+        // SAFETY: as in [`vec_words`]: `words` points at `v`, a live
+        // `Vec<T>` of three words (the assert above), aligned for a word,
+        // every byte initialised, which the caller's shared reference keeps
+        // from being moved, dropped or written by safe code meanwhile. Each
+        // place is below 3 (asserted above), so each read is in bounds.
+        // Read as integers and volatile, as there; no reference to the
+        // elements is made and nothing the pointer names is read.
+        unsafe {
+            Header {
+                ptr: words.add(ptr).read_volatile(),
+                len: words.add(len).read_volatile(),
+                cap: words.add(cap).read_volatile(),
+            }
+        }
+    }
+
+    /// Whether no vector of elements of layout `elem` has this header, and
+    /// whether its next use would fault or reach memory that is not the
+    /// vector's: a null or misaligned pointer with room (a push writes
+    /// there, a drop frees it), a length past the room (a read or a drain
+    /// runs past it), or room past what an allocation can hold. Every
+    /// vector safe code makes passes, empty or with no room too (a vector
+    /// with no room points at `elem`'s alignment). Other headers no vector
+    /// has (all zero, say) reach no memory at their next use. Of a vector of
+    /// zero-sized elements only the pointer is looked at: its room's word
+    /// is not its room. (Each test is made, with no branch between them:
+    /// `&` and `|`, not `&&` and `||`.)
+    const fn verdict(self, elem: std::alloc::Layout) -> (bool, bool) {
+        let sized = elem.size() > 0;
+        let most = isize::MAX as usize / if sized { elem.size() } else { 1 };
+        let pointer = (self.ptr == 0) | (self.ptr % elem.align() != 0);
+        let fatal = sized & ((self.len > self.cap) | (self.cap > most) | (pointer & (self.cap > 0)));
+        (pointer | fatal, fatal)
+    }
+}
+
+/// A report's line for the vector `name` at `at` (its header's address),
+/// of elements of layout `elem`, whose header is `header`: its words, and
+/// what [`Header::verdict`] finds of them.
+fn header_line(name: &str, at: &str, header: Header, elem: std::alloc::Layout) -> String {
+    let verdict = match header.verdict(elem) {
+        (_, true) => " (no vector has this header; its next use reaches memory not its own)",
+        (true, false) => " (no vector has this header)",
+        (false, false) => "",
+    };
+    format!("  {name}: ptr={:#x} len={} cap={} at={at}{verdict}", header.ptr, header.len, header.cap)
+}
+
+/// How a [`Built`]'s records and entries disagree ([`Built::agrees`],
+/// [`Built::records_short_at`]): fewer records than entries (the build's
+/// walk writes the record of each entry it finds, and its write past the
+/// records panics), or more (the walk reads only the first). No build
+/// leaves a list so: either means something else wrote its memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Disagreement {
+    RecordsShort { records: usize, entries: usize },
+    RecordsLong { records: usize, entries: usize },
+}
+
+impl Built {
+    /// Whether its records and entries agree, as every build leaves them (a
+    /// record for each entry), by their headers' lengths ([`Header::of`]).
+    fn agrees(&self) -> Result<(), Disagreement> {
+        let order = vec_order();
+        let records = Header::in_order(&self.records, order).len;
+        let entries = Header::in_order(&self.entries, order).len;
+        match records.cmp(&entries) {
+            std::cmp::Ordering::Equal => Ok(()),
+            std::cmp::Ordering::Less => Err(Disagreement::RecordsShort { records, entries }),
+            std::cmp::Ordering::Greater => Err(Disagreement::RecordsLong { records, entries }),
+        }
+    }
+
+    /// At entry `i` of a build's walk, before its record is written: too
+    /// few records for it, by the length their header holds now ([`Header`],
+    /// `order` from [`vec_order`]), read again rather than kept from before
+    /// the walk. They agreed with the entries then ([`Built::agrees`]), so
+    /// fewer now were written during the walk.
+    #[inline]
+    fn records_short_at(&self, i: usize, order: [usize; 3]) -> Option<Disagreement> {
+        let records = Header::in_order(&self.records, order).len;
+        (i >= records).then(|| Disagreement::RecordsShort { records, entries: Header::in_order(&self.entries, order).len })
+    }
+
+    /// Its vectors' names, the addresses of their headers, their headers
+    /// ([`Header::of`]) and their elements' layouts, for reports.
+    fn headers(&self) -> [(&'static str, usize, Header, std::alloc::Layout); 9] {
+        fn one<T>(name: &'static str, v: &Vec<T>) -> (&'static str, usize, Header, std::alloc::Layout) {
+            (name, std::ptr::from_ref(v) as usize, Header::of(v), std::alloc::Layout::new::<T>())
+        }
+        [
+            one("entries", &self.entries),
+            one("owing", &self.owing),
+            one("at", &self.at),
+            one("words", &self.words),
+            one("bytes", &self.bytes),
+            one("records", &self.records),
+            one("before", &self.before),
+            one("before_bytes", &self.before_bytes),
+            one("found", &self.found),
+        ]
+    }
+}
+
+/// The report of `built`'s disagreement `why` ([`built_disagrees`]): a
+/// heading, then lines of what the list holds and where, its vectors'
+/// headers each on a line of its own ([`header_line`]).
+fn built_report(built: &Built, why: Disagreement, at: Option<usize>, from_before: bool, table: u64, state: usize) -> String {
+    use std::fmt::Write;
+    let (what, records, entries) = match why {
+        Disagreement::RecordsShort { records, entries } => ("fewer", records, entries),
+        Disagreement::RecordsLong { records, entries } => ("more", records, entries),
+    };
+    let mut text = format!("descriptor table list: {what} records than entries (records={records} entries={entries}), found ");
+    match at {
+        None => text.push_str("before the build's walk"),
+        Some(i) => {
+            let _ = write!(text, "at entry={i} of the build's walk, after they agreed before it");
+        }
+    }
+    let _ = write!(
+        text,
+        "\n  table={table:#x} from_before={from_before} built_at={:#x} built_bytes={} state_at={state:#x}",
+        std::ptr::from_ref(built) as usize,
+        size_of::<Built>(),
+    );
+    let _ = write!(
+        text,
+        "\n  built: made={} prior={} part={:#x} host_list={} live={} heap={:#x} writes={} layout={:#x} count={} owed={} \
+         chunk={:#x} offset={:#x}",
+        built.made,
+        built.prior,
+        built.part,
+        built.list,
+        built.live,
+        built.heap,
+        built.writes,
+        built.layout,
+        built.count,
+        built.owed,
+        built.chunk,
+        built.offset,
+    );
+    let Counts { moved, buffers, textures, objects } = built.counts;
+    let _ = write!(text, "\n  counts: moved={moved} buffers={buffers} textures={textures} objects={objects}");
+    for (name, address, header, elem) in built.headers() {
+        text.push('\n');
+        text.push_str(&header_line(name, &format!("{address:#x}"), header, elem));
+    }
+    let thread = std::thread::current();
+    let _ = write!(text, "\n  thread: name={} id={:?}", thread.name().unwrap_or("none"), thread.id());
+    text
+}
+
+/// Says `built`'s disagreement `why`, found before the build's walk (`at`
+/// none) or at its entry `at`, of the view table at `table` in the draw
+/// state at `state` ([`built_report`]). Panics if one of the list's
+/// vectors' headers would reach memory not its own at its next use
+/// ([`Header::verdict`]). Otherwise says it at error, once per kind (more
+/// records, fewer before the walk, fewer during it), and returns whether
+/// it did; the build goes on as it would have.
+#[cold]
+#[inline(never)]
+fn built_disagrees(built: &Built, why: Disagreement, at: Option<usize>, from_before: bool, table: u64, state: usize) -> bool {
+    use std::sync::atomic::AtomicU8;
+    static SAID: AtomicU8 = AtomicU8::new(0);
+    if built.headers().iter().any(|&(_, _, header, elem)| header.verdict(elem).1) {
+        panic!("{}", built_report(built, why, at, from_before, table, state));
+    }
+    let kind = match (why, at) {
+        (Disagreement::RecordsLong { .. }, _) => 1,
+        (Disagreement::RecordsShort { .. }, None) => 2,
+        (Disagreement::RecordsShort { .. }, Some(_)) => 4,
+    };
+    if SAID.fetch_or(kind, Ordering::Relaxed) & kind != 0 {
+        return false;
+    }
+    tracing::error!("{} (said once)", built_report(built, why, at, from_before, table, state));
+    true
+}
+
 /// What an entry's word in a list is, for a walk again of the list
 /// ([`State::list_entry`]): a staged view's slot or the null slot, found
 /// again at every walk; or the list's own, which stands: a single slot
@@ -5781,6 +6029,12 @@ impl State {
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
+            // A record for each entry, as every build leaves them
+            // ([`Built::agrees`]); else said ([`built_disagrees`]).
+            let order = vec_order();
+            if let Err(why) = built.agrees() {
+                built_disagrees(built, why, None, from_before, table, std::ptr::from_ref::<State>(self) as usize);
+            }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -5848,6 +6102,12 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
+                // Fewer records now than before the walk were written during
+                // it ([`Built::records_short_at`]): said, and the write below
+                // panics as it would have.
+                if let Some(why) = built.records_short_at(i, order) {
+                    built_disagrees(built, why, Some(i), from_before, table, std::ptr::from_ref::<State>(self) as usize);
+                }
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
@@ -8176,6 +8436,188 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// Puts `words` in `v`'s header, in the order they lie in it
+    /// ([`vec_words`]).
+    ///
+    /// # Safety
+    ///
+    /// Until `v`'s own words are put back, nothing may read, use or drop
+    /// `v` as a vector (only its words may be read, [`vec_words`]): it may
+    /// hold a header no vector has.
+    unsafe fn put_words<T>(v: &mut Vec<T>, words: [usize; 3]) {
+        // SAFETY: `v` is a live vector of three words, aligned for a word
+        // ([`vec_words`]), so the write is in bounds and aligned; the
+        // caller keeps it from being used as a vector until its own words
+        // are back.
+        unsafe { std::ptr::from_mut(v).cast::<[usize; 3]>().write(words) }
+    }
+
+    /// The places of a vector's pointer, length and room, found once from
+    /// a vector of zero-sized elements, are where vectors of the elements
+    /// the checks read hold them, allocated or not.
+    #[test]
+    fn vec_order_matches_allocated_vectors() {
+        let mut places = vec_order();
+        places.sort_unstable();
+        assert_eq!(places, [0, 1, 2]);
+        fn holds<T>(v: &Vec<T>) {
+            let header = Header { ptr: v.as_ptr() as usize, len: v.len(), cap: v.capacity() };
+            assert_eq!(Header::of(v), header, "{}", std::any::type_name::<T>());
+        }
+        let mut words = Vec::<u64>::with_capacity(9);
+        words.extend([1, 2]);
+        holds(&words);
+        let mut set = Vec::<u32>::with_capacity(5);
+        set.push(3);
+        holds(&set);
+        let mut at = Vec::<u16>::with_capacity(3);
+        at.push(1);
+        holds(&at);
+        let mut records = Vec::<Option<[u64; 4]>>::with_capacity(4);
+        records.push(None);
+        holds(&records);
+        holds(&Vec::<u64>::new());
+    }
+
+    /// The header of the bits' vector found drained (pointer 0, length
+    /// `usize::MAX`) and other headers that reach memory not their own at
+    /// their next use are fatal; all zero, or misaligned with no room, no
+    /// vector has but they reach nothing; every vector safe code makes
+    /// passes, empty, with no room, full, cleared, of zero-sized elements.
+    #[test]
+    fn header_verdicts() {
+        use std::alloc::Layout;
+        let (u32s, u64s, units) = (Layout::new::<u32>(), Layout::new::<u64>(), Layout::new::<()>());
+        let header = |ptr, len, cap| Header { ptr, len, cap };
+        for cap in [0, 4, usize::MAX] {
+            assert_eq!(header(0, usize::MAX, cap).verdict(u32s), (true, true), "null, length usize::MAX, room {cap}");
+        }
+        assert_eq!(header(0, 0, 0).verdict(u32s), (true, false), "all zero");
+        assert_eq!(header(0, 0, 4).verdict(u32s), (true, true), "null with room");
+        assert_eq!(header(0x1002, 0, 0).verdict(u32s), (true, false), "misaligned, no room");
+        assert_eq!(header(0x1004, 1, 4).verdict(u64s), (true, true), "misaligned with room");
+        assert_eq!(header(0x1000, 5, 4).verdict(u32s), (true, true), "longer than its room");
+        assert_eq!(header(0x1000, 0, isize::MAX as usize / 8 + 1).verdict(u64s), (true, true), "room past an allocation");
+        assert_eq!(header(0, 5, 0).verdict(units), (true, false), "zero-sized elements: their pointer alone");
+
+        fn passes<T>(v: &Vec<T>) -> bool {
+            Header::of(v).verdict(Layout::new::<T>()) == (false, false)
+        }
+        assert!(passes(&Vec::<u32>::new()));
+        assert!(passes(&Vec::<u64>::with_capacity(0)));
+        assert!(passes(&Vec::<u8>::new()));
+        assert!(passes(&vec![7u32; 3]));
+        let mut v = Vec::<u64>::with_capacity(10);
+        v.push(1);
+        assert!(passes(&v));
+        v.clear();
+        assert!(passes(&v));
+        v.shrink_to_fit();
+        assert!(passes(&v));
+        assert!(passes(&vec![(); 5]), "zero-sized elements");
+        assert!(passes(&Vec::<()>::new()));
+    }
+
+    /// Records and entries agree as every build leaves them; fewer records
+    /// or more disagree, with both lengths. More before the walk is said
+    /// once, and the build goes on (no header reaches memory not its own).
+    #[test]
+    fn built_disagreement_is_named() {
+        let mut built = Built::default();
+        assert_eq!(built.agrees(), Ok(()), "an empty list agrees");
+        built.entries = vec![0; 7];
+        built.records = vec![None; 7];
+        assert_eq!(built.agrees(), Ok(()), "a record for each entry");
+        built.records.truncate(6);
+        assert_eq!(built.agrees(), Err(Disagreement::RecordsShort { records: 6, entries: 7 }));
+        built.records.resize(8, None);
+        let why = Disagreement::RecordsLong { records: 8, entries: 7 };
+        assert_eq!(built.agrees(), Err(why));
+        let said = [0, 1].map(|_| built_disagrees(&built, why, None, false, 0x1000, 0x2000));
+        assert_eq!(said, [true, false], "said once");
+        let report = built_report(&built, why, None, false, 0x1000, 0x2000);
+        let heading = "descriptor table list: more records than entries (records=8 entries=7), found before the build's walk\n";
+        assert!(report.starts_with(heading), "{report}");
+        assert!(report.contains("\n  table=0x1000 from_before=false built_at=0x"), "{report}");
+        assert!(report.lines().all(|line| line.len() < 200), "{report}");
+    }
+
+    /// A list's records, one for each of its seven entries before the
+    /// walk, made six during it by a write of their header's length: the
+    /// check at the walk's write finds them short at entry 6 (not at 5), by
+    /// the length their header holds now, and the report gives that
+    /// header's words. It is said once and the walk goes on (to the write,
+    /// which panics). The header's own words go back before it is used.
+    #[test]
+    fn built_records_shortened_during_the_walk_are_found() {
+        let mut built = Built::default();
+        built.entries = vec![0; 7];
+        built.records = vec![None; 7];
+        assert_eq!(built.agrees(), Ok(()));
+        let order = vec_order();
+        assert_eq!(built.records_short_at(6, order), None, "a record for entry 6");
+        let kept = vec_words(&built.records);
+        let mut short = kept;
+        short[order[1]] = 6;
+        // SAFETY: six records of the seven made, with room for seven: a
+        // header a vector can have. Its own words go back below, before
+        // the vector is used or dropped.
+        unsafe { put_words(&mut built.records, short) };
+        let found = [5, 6].map(|i| built.records_short_at(i, order));
+        let agrees = built.agrees();
+        let why = Disagreement::RecordsShort { records: 6, entries: 7 };
+        let report = built_report(&built, why, Some(6), true, 0x1000, 0x2000);
+        let said = [0, 1].map(|_| built_disagrees(&built, why, Some(6), true, 0x1000, 0x2000));
+        // SAFETY: the vector's own words.
+        unsafe { put_words(&mut built.records, kept) };
+        assert_eq!(found, [None, Some(why)]);
+        assert_eq!(agrees, Err(why));
+        let line = format!(
+            "\n  records: ptr={:#x} len=6 cap={} at={:#x}\n",
+            built.records.as_ptr() as usize,
+            built.records.capacity(),
+            std::ptr::from_ref(&built.records) as usize
+        );
+        assert!(report.contains(&line), "{line}\n{report}");
+        let heading = "descriptor table list: fewer records than entries (records=6 entries=7), found at entry=6 of the build's walk";
+        assert!(report.starts_with(heading), "{report}");
+        assert_eq!(said, [true, false], "said once, not fatal");
+        assert!(report.lines().all(|line| line.len() < 200), "{report}");
+    }
+
+    /// A list whose records' header holds a null pointer with room (a push
+    /// would write through it): a disagreement found then panics with the
+    /// report, which names that header so. Its own words go back before it
+    /// is used.
+    #[test]
+    fn built_disagreement_panics_on_a_header_that_reaches_memory_not_its_own() {
+        let mut built = Built::default();
+        built.entries = vec![0; 7];
+        built.records = vec![None; 6];
+        let kept = vec_words(&built.records);
+        let mut null = kept;
+        null[vec_order()[0]] = 0;
+        // SAFETY: its own words go back below, before the vector is used or
+        // dropped; meanwhile only its words are read.
+        unsafe { put_words(&mut built.records, null) };
+        let agrees = built.agrees();
+        let why = Disagreement::RecordsShort { records: 6, entries: 7 };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            built_disagrees(&built, why, None, false, 0x1000, 0x2000)
+        }));
+        // SAFETY: the vector's own words.
+        unsafe { put_words(&mut built.records, kept) };
+        assert_eq!(agrees, Err(why));
+        let message = caught.expect_err("a header that reaches memory not its own is fatal");
+        let message = message.downcast_ref::<String>().expect("a formatted panic");
+        let line = format!(
+            "\n  records: ptr=0x0 len=6 cap={} at={:#x} (no vector has this header; its next use reaches memory not its own)\n",
+            built.records.capacity(),
+            std::ptr::from_ref(&built.records) as usize
+        );
+        assert!(message.contains(&line), "{line}\n{message}");
     }
 }
 
