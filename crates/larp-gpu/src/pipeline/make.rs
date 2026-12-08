@@ -166,32 +166,15 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline nothing has asked for is made only for its
-        // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
-        // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
-        // since makes it now; one asking later finds it released.
-        // In resident mode an existing blob must still become a live D3D12
-        // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
-        // are also kept resident unless opted out or Windows commit headroom is low.
-        let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        // A quad mask variant is kept once made, under the same commit
-        // guard as the drawn ones: the runs list a few hundred
-        // (`super::created::note_quad`) and make them while the title is
-        // held; released there, each was made again at its first draw, and
-        // drawn whole with its base pipeline until then ([`ready`]), which
-        // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
-        // is made and kept too, as if a draw had asked for it, under the same
-        // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        // Whether it is kept resident, and for what ([`Pending::keep_decision`]).
+        let keep_drawn = !self.computes() && keep_drawn_pipeline(&self.key);
+        let keep = self.keep_decision(
+            mesh_keep(),
+            DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            keep_graphics_pipelines(),
+            keep_drawn,
+        );
+        let keep_resident = keep.resident;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -249,12 +232,13 @@ impl Pending {
             return;
         };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
-            if world && made.is_some() {
-                WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
-            }
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            let counters = KeptCounters {
+                graphics: &KEPT_FOR_DRAWS,
+                compute: &KEPT_COMPUTE,
+                world_load: &WORLD_LOAD_KEPT,
+                mesh: &MESH_KEPT,
+            };
+            if count_kept(keep, made.is_some(), &counters) {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
@@ -313,6 +297,63 @@ impl Pending {
             .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
+    /// Whether it has a mesh stage: one of the world's materials (upstream
+    /// issue 2443).
+    fn meshes(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
+    /// Whether [`Pending::make`] keeps it resident, and for what. Every input
+    /// is an argument, so this is all of the decision: `mesh_mode`,
+    /// `LARP_KEEP_MESH_PIPELINES` ([`mesh_keep`]); `commit_low`, Windows
+    /// commit headroom has fallen below the drawn pipelines' floor
+    /// ([`refresh_drawn_commit_guard`]); `keep_all`, every graphics pipeline
+    /// is kept ([`configure_graphics_pipeline_residency`]); `keep_drawn`, a
+    /// draw asked for it in an earlier run ([`keep_drawn_pipeline`]).
+    fn keep_decision(&self, mesh_mode: MeshKeep, commit_low: bool, keep_all: bool, keep_drawn: bool) -> KeepDecision {
+        // A graphics pipeline nothing has asked for is made only for its
+        // blob (released by `make`), so not at all when its blob is there
+        // already (`super::blobs::unless_on_disk`): at a start after the
+        // first, the listed ones were all read and created from their blobs
+        // and released again, 102,687 in 43 to 47 s of the menu's hold
+        // (two runs: 17 GB of blobs read). A draw asking for it
+        // since makes it now; one asking later finds it released.
+        // In resident mode an existing blob must still become a live D3D12
+        // object during warmup, including for a quad-mask variant. Graphics
+        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
+        // are also kept resident unless opted out or Windows commit headroom is low.
+        let compute = self.computes();
+        let keep_drawn = !compute && keep_drawn;
+        // A quad mask variant is kept once made, under the same commit
+        // guard as the drawn ones: the runs list a few hundred
+        // (`super::created::note_quad`) and make them while the title is
+        // held; released there, each was made again at its first draw, and
+        // drawn whole with its base pipeline until then ([`ready`]), which
+        // shows (dithered clouds flickering).
+        let quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
+        // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
+        // is made and kept too, as if a draw had asked for it, under the same
+        // commit guard as the drawn ones and the quad mask variants.
+        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // One with a mesh stage (a world material) is made and kept with
+        // `LARP_KEEP_MESH_PIPELINES=hold`, under the same commit guard: once
+        // the guard trips, the rest are passed over for their blob, as
+        // without it. Decided where it is made, not marked where it is
+        // queued, so every one a worker makes is covered: those of the list
+        // in the menu's hold, those the title creates beside it, and those
+        // made after the hold, in play. Not a quad mask variant
+        // ([`Pending::quad_of`], whose shaders are its base's): those are
+        // kept as one, above.
+        let wanted = mesh_mode == MeshKeep::Hold && self.base.is_none() && self.meshes();
+        let mesh = !compute && kept_under_commit_guard(wanted, commit_low);
+        KeepDecision {
+            compute,
+            resident: compute || quad || keep_all || keep_drawn || world || mesh,
+            world,
+            mesh,
+            guarded: keep_drawn || quad || world || mesh,
+        }
+    }
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -467,9 +508,22 @@ fn refresh_drawn_commit_guard() {
                 limit_mib = commit.limit >> 20,
                 headroom_mib = commit.headroom() >> 20,
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                "pipelines: Windows commit headroom fell below 4 GiB; pausing {} to avoid OOM",
+                paused_by_guard(mesh_keep() == MeshKeep::Hold)
             );
         }
+    }
+}
+
+/// What tripping the commit guard pauses, as its warning says it
+/// ([`refresh_drawn_commit_guard`]): the mesh-stage pipelines' retention
+/// too when `LARP_KEEP_MESH_PIPELINES=hold` keeps them (`mesh`), since it
+/// shares the one guard.
+fn paused_by_guard(mesh: bool) -> &'static str {
+    if mesh {
+        "drawn-pipeline, quad mask variant and mesh-stage (LARP_KEEP_MESH_PIPELINES=hold) retention"
+    } else {
+        "drawn-pipeline and quad mask variant retention"
     }
 }
 
@@ -546,6 +600,56 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// [`world_load_may_mark`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
+}
+
+/// Whether [`Pending::make`] keeps a pipeline resident, and for what
+/// ([`Pending::keep_decision`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepDecision {
+    /// A compute pipeline: always kept, counted in [`KEPT_COMPUTE`].
+    compute: bool,
+    /// Kept resident: not made only for its blob, so neither passed over
+    /// for it nor released.
+    resident: bool,
+    /// Kept for the world's load (`LARP_KEEP_WORLD_LOAD`), counted in
+    /// [`WORLD_LOAD_KEPT`].
+    world: bool,
+    /// Kept for `LARP_KEEP_MESH_PIPELINES=hold`, counted in [`MESH_KEPT`].
+    mesh: bool,
+    /// Kept by a retention under the commit guard (drawn, quad mask
+    /// variant, world's load, mesh stage): counting it may re-check the
+    /// guard ([`count_kept`]).
+    guarded: bool,
+}
+
+/// The counters [`count_kept`] adds a kept pipeline to: [`KEPT_FOR_DRAWS`],
+/// [`KEPT_COMPUTE`], [`WORLD_LOAD_KEPT`] and [`MESH_KEPT`] in [`Pending::make`].
+struct KeptCounters<'a> {
+    graphics: &'a AtomicU64,
+    compute: &'a AtomicU64,
+    world_load: &'a AtomicU64,
+    mesh: &'a AtomicU64,
+}
+
+/// Counts a pipeline [`Pending::make`] kept (`made`: it was made; one that
+/// could not be made is kept as the answer and counted nowhere) for what
+/// `keep` says it was kept for, and says whether the commit guard is due
+/// its re-check ([`refresh_drawn_commit_guard`]): every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`] kept, when a retention under the guard kept
+/// this one. The graphics or compute count is added first and the mesh
+/// count last, with `Release`, so [`Totals::now`], reading the mesh count
+/// first with `Acquire`, never sees more mesh-stage pipelines kept than
+/// graphics ones.
+fn count_kept(keep: KeepDecision, made: bool, counters: &KeptCounters) -> bool {
+    let kept = if keep.compute { counters.compute } else { counters.graphics };
+    let prev = kept.fetch_add(u64::from(made), Ordering::Relaxed);
+    if keep.world && made {
+        counters.world_load.fetch_add(1, Ordering::Relaxed);
+    }
+    if keep.mesh && made {
+        counters.mesh.fetch_add(1, Ordering::Release);
+    }
+    keep.guarded && made && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
@@ -998,8 +1102,9 @@ static LONG_WAITS: AtomicU64 = AtomicU64::new(0);
 /// it after the hold ([`BLOCKED_IN_PLAY_US`]), the pipelines title threads
 /// that waited created from their blob and compiled
 /// (`super::blobs::in_play_counts`, the hold included despite the name), the
-/// graphics pipelines kept for draws ([`KEPT_FOR_DRAWS`]) and the
-/// mesh-stage pipelines created from their blob by any thread
+/// graphics pipelines kept for draws ([`KEPT_FOR_DRAWS`]), those of them
+/// kept for `LARP_KEEP_MESH_PIPELINES` ([`MESH_KEPT`]) and the mesh-stage
+/// pipelines created from their blob by any thread
 /// (`super::blobs::mesh_from_blob`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Totals {
@@ -1009,12 +1114,17 @@ struct Totals {
     from_blob: super::blobs::InPlay,
     compiled: super::blobs::InPlay,
     kept_for_draws: u64,
+    mesh_kept: u64,
     mesh_from_blob: super::blobs::InPlay,
 }
 
 impl Totals {
     fn now() -> Totals {
         let (from_blob, compiled) = super::blobs::in_play_counts();
+        // [`MESH_KEPT`] first: [`count_kept`] adds to [`KEPT_FOR_DRAWS`]
+        // before it, and to it with release, so what is read of it here
+        // (acquire) is never more than what is read of the other after.
+        let mesh_kept = MESH_KEPT.load(Ordering::Acquire);
         Totals {
             long_waits: LONG_WAITS.load(Ordering::Relaxed),
             blocked_ms: blocked_ms(),
@@ -1022,6 +1132,7 @@ impl Totals {
             from_blob,
             compiled,
             kept_for_draws: KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            mesh_kept,
             mesh_from_blob: super::blobs::mesh_from_blob(),
         }
     }
@@ -1032,8 +1143,16 @@ impl Totals {
 // they print the same counter, so that one parse reads both.
 impl std::fmt::Display for Totals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Totals { long_waits, blocked_ms, blocked_in_play_ms, from_blob, compiled, kept_for_draws, mesh_from_blob } =
-            self;
+        let Totals {
+            long_waits,
+            blocked_ms,
+            blocked_in_play_ms,
+            from_blob,
+            compiled,
+            kept_for_draws,
+            mesh_kept,
+            mesh_from_blob,
+        } = self;
         writeln!(f, "pipelines: totals at the end of the run")?;
         writeln!(
             f,
@@ -1053,7 +1172,7 @@ impl std::fmt::Display for Totals {
              compiled_longest_ms={:.1}",
             compiled.n, compiled.total_ms, compiled.longest_ms
         )?;
-        writeln!(f, "  graphics pipelines kept: kept_for_draws={kept_for_draws}")?;
+        writeln!(f, "  graphics pipelines kept: kept_for_draws={kept_for_draws} mesh_kept={mesh_kept}")?;
         write!(
             f,
             "  mesh-stage pipelines created from their blob by any thread: mesh_from_blob={} \
@@ -1517,6 +1636,85 @@ fn keep_world_load() -> bool {
     *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
 }
 
+/// Pipelines with a mesh stage made and kept for `LARP_KEEP_MESH_PIPELINES`
+/// ([`KeepDecision::mesh`]), whether or not another reason kept them too.
+static MESH_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// What `LARP_KEEP_MESH_PIPELINES` keeps: a temporary A/B switch (see
+/// `docs/environment-variables.md` for when it is made the default or
+/// removed). On warm starts the in-play waits for a pipeline were for those
+/// with a mesh stage, the world's materials (upstream issue 2443): made only
+/// for their blob in the menu's hold and released, each was made again from
+/// its blob at its first draw, on the title's thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeshKeep {
+    /// Not set, or any value but `hold`: as without it.
+    Off,
+    /// `hold`: every pipeline with a mesh stage a worker makes is kept where
+    /// it is made, under the drawn pipelines' commit guard: those of the
+    /// list in the menu's hold (which is longer by their loads), and those
+    /// made after it, in play.
+    Hold,
+}
+
+/// What `LARP_KEEP_MESH_PIPELINES` was set to ([`parse_keep_mesh_pipelines`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeshKeepValue {
+    /// Not set, or empty (surrounding whitespace ignored).
+    Unset,
+    /// `hold`.
+    Hold,
+    /// Anything else, `1` included: not recognised, so off, with a warning
+    /// ([`mesh_keep`]).
+    Unrecognised,
+}
+
+/// `LARP_KEEP_MESH_PIPELINES` ([`MeshKeep`], [`mesh_keep_of`]). Says once
+/// that `hold` is on, or that the value is not recognised and it is off.
+fn mesh_keep() -> MeshKeep {
+    static MODE: OnceLock<MeshKeep> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let raw = std::env::var_os("LARP_KEEP_MESH_PIPELINES");
+        let raw = raw.as_ref().map(|v| v.to_string_lossy());
+        let value = parse_keep_mesh_pipelines(raw.as_deref());
+        if value == MeshKeepValue::Unrecognised {
+            tracing::warn!(
+                value = raw.as_deref().unwrap_or_default(),
+                "pipelines: LARP_KEEP_MESH_PIPELINES is not recognised (only hold is); mesh-stage pipelines are not kept"
+            );
+        }
+        let mode = mesh_keep_of(preload, value);
+        if mode == MeshKeep::Hold {
+            tracing::info!(
+                "pipelines (LARP_KEEP_MESH_PIPELINES=hold): those with a mesh stage are made and kept, in the menu's \
+                 hold for the listed ones and in play for the rest, under the drawn pipelines' commit guard"
+            );
+        }
+        mode
+    })
+}
+
+/// The value of `LARP_KEEP_MESH_PIPELINES`, case and surrounding whitespace
+/// ignored ([`MeshKeepValue`]).
+fn parse_keep_mesh_pipelines(value: Option<&str>) -> MeshKeepValue {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => MeshKeepValue::Unset,
+        Some("hold") => MeshKeepValue::Hold,
+        Some(_) => MeshKeepValue::Unrecognised,
+    }
+}
+
+/// What `LARP_KEEP_MESH_PIPELINES` keeps for its `value`: off in a preload
+/// run (`LARP_PRELOAD`, `preload`), like the drawn pipelines, and for any
+/// value but `hold`.
+fn mesh_keep_of(preload: bool, value: MeshKeepValue) -> MeshKeep {
+    match value {
+        MeshKeepValue::Hold if !preload => MeshKeep::Hold,
+        _ => MeshKeep::Off,
+    }
+}
+
 /// The detour of the title's render-phase build is placed
 /// ([`render_phases_hooked`]): only then does [`wait_until_all_made`] run,
 /// so only then can [`PHASES_DONE`] close the world-load window.
@@ -1804,6 +2002,17 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    if mesh_keep() == MeshKeep::Hold {
+                        let commit = SystemCommit::sample();
+                        tracing::info!(
+                            mesh_kept = MESH_KEPT.load(Ordering::Relaxed),
+                            commit_guard_paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                            commit_used_mib = commit.as_ref().map(|c| c.used >> 20),
+                            commit_headroom_mib = commit.as_ref().map(|c| c.headroom() >> 20),
+                            "pipelines (LARP_KEEP_MESH_PIPELINES=hold): those with a mesh stage kept by the hold's end, \
+                             and Windows system commit"
+                        );
+                    }
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -2985,7 +3194,8 @@ mod tests {
             blocked_in_play_ms: 19_159.1004,
             from_blob: InPlay { n: 444, total_ms: 17_167.73, longest_ms: 804.21 },
             compiled: InPlay { n: 2, total_ms: 610.0, longest_ms: 400.04 },
-            kept_for_draws: 4_577,
+            kept_for_draws: 29_577,
+            mesh_kept: 25_000,
             mesh_from_blob: InPlay { n: 6_530, total_ms: 61_500.0, longest_ms: 12.06 },
         };
         assert_eq!(
@@ -2997,7 +3207,7 @@ mod tests {
              from_blob_longest_ms=804.2\n  \
              of those created, compiled: created_in_play_compiled=2 compiled_driver_ms=610.0 \
              compiled_longest_ms=400.0\n  \
-             graphics pipelines kept: kept_for_draws=4577\n  \
+             graphics pipelines kept: kept_for_draws=29577 mesh_kept=25000\n  \
              mesh-stage pipelines created from their blob by any thread: mesh_from_blob=6530 \
              mesh_from_blob_driver_ms=61500.0 mesh_from_blob_longest_ms=12.1"
         );
@@ -3008,6 +3218,7 @@ mod tests {
             from_blob: none,
             compiled: none,
             kept_for_draws: 0,
+            mesh_kept: 0,
             mesh_from_blob: none,
         };
         assert_eq!(
@@ -3019,7 +3230,7 @@ mod tests {
              from_blob_longest_ms=0.0\n  \
              of those created, compiled: created_in_play_compiled=0 compiled_driver_ms=0.0 \
              compiled_longest_ms=0.0\n  \
-             graphics pipelines kept: kept_for_draws=0\n  \
+             graphics pipelines kept: kept_for_draws=0 mesh_kept=0\n  \
              mesh-stage pipelines created from their blob by any thread: mesh_from_blob=0 \
              mesh_from_blob_driver_ms=0.0 mesh_from_blob_longest_ms=0.0"
         );
@@ -3031,6 +3242,7 @@ mod tests {
             from_blob: huge,
             compiled: huge,
             kept_for_draws: 9_999_999,
+            mesh_kept: 9_999_999,
             mesh_from_blob: huge,
         };
         for line in most.to_string().lines() {
@@ -3050,21 +3262,24 @@ mod tests {
     }
 
     /// [`Totals::now`] reads the counters the report names. No other test
-    /// writes [`LONG_WAITS`] or [`KEPT_FOR_DRAWS`] (only `wait_for` and
-    /// `Pending::make` do), so their steps here are exact; the frame budget
-    /// test adds to the blocked time too, so that is only at least. The
-    /// in-play creations are not checked here: the blobs' in-play test
-    /// counts those exactly, and adding to them here would race it.
+    /// writes [`LONG_WAITS`], [`KEPT_FOR_DRAWS`] or [`MESH_KEPT`] (only
+    /// `wait_for` and `Pending::make` do; the counting tests count into
+    /// their own), so their steps here are exact; the frame budget test adds
+    /// to the blocked time too, so that is only at least. The in-play
+    /// creations are not checked here: the blobs' in-play test counts those
+    /// exactly, and adding to them here would race it.
     #[test]
     fn the_totals_read_their_counters() {
         let before = Totals::now();
         LONG_WAITS.fetch_add(3, Ordering::Relaxed);
         KEPT_FOR_DRAWS.fetch_add(5, Ordering::Relaxed);
+        MESH_KEPT.fetch_add(2, Ordering::Release);
         add_blocked_to(7_000, false, &BLOCKED_US, &BLOCKED_IN_PLAY_US);
         add_blocked_to(11_000, true, &BLOCKED_US, &BLOCKED_IN_PLAY_US);
         let after = Totals::now();
         assert_eq!(after.long_waits - before.long_waits, 3);
         assert_eq!(after.kept_for_draws - before.kept_for_draws, 5);
+        assert_eq!(after.mesh_kept - before.mesh_kept, 2);
         assert!(after.blocked_ms - before.blocked_ms >= 18.0, "{before:?} {after:?}");
         assert!(after.blocked_in_play_ms - before.blocked_in_play_ms >= 7.0, "{before:?} {after:?}");
     }
@@ -3623,6 +3838,241 @@ mod tests {
         let under_pressure = kept_under_commit_guard(p.world.load(Ordering::Relaxed), true);
         assert!(p.needs_blob_only(under_pressure));
         assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
+    }
+
+    /// `hold` is recognised; unset or empty is as without the variable; any
+    /// other value (`1`, which upstream's posted patch uses for a mode not
+    /// here, included) is not recognised, which [`mesh_keep`] warns of.
+    #[test]
+    fn keep_mesh_pipelines_is_off_unless_hold() {
+        for unset in [None, Some(""), Some(" "), Some("\t")] {
+            assert_eq!(parse_keep_mesh_pipelines(unset), MeshKeepValue::Unset, "{unset:?}");
+        }
+        for other in ["0", "1", "auto", "on", "true", "holds", "hold1", "ho ld"] {
+            assert_eq!(parse_keep_mesh_pipelines(Some(other)), MeshKeepValue::Unrecognised, "{other:?}");
+        }
+        for on in ["hold", " HOLD ", "Hold"] {
+            assert_eq!(parse_keep_mesh_pipelines(Some(on)), MeshKeepValue::Hold, "{on:?}");
+        }
+    }
+
+    /// Only `hold` keeps them, and not in a preload run (`LARP_PRELOAD`).
+    #[test]
+    fn mesh_keeping_is_hold_only_outside_a_preload_run() {
+        use MeshKeepValue::{Hold, Unrecognised, Unset};
+        for (preload, value, mode) in [
+            (false, Hold, MeshKeep::Hold),
+            (true, Hold, MeshKeep::Off),
+            (false, Unset, MeshKeep::Off),
+            (true, Unset, MeshKeep::Off),
+            (false, Unrecognised, MeshKeep::Off),
+            (true, Unrecognised, MeshKeep::Off),
+        ] {
+            assert_eq!(mesh_keep_of(preload, value), mode, "preload={preload} {value:?}");
+        }
+    }
+
+    /// The commit guard's warning names the mesh-stage retention when it is
+    /// on, and is as before when it is off.
+    #[test]
+    fn the_commit_guard_warning_names_mesh_retention_when_it_is_on() {
+        assert_eq!(paused_by_guard(false), "drawn-pipeline and quad mask variant retention");
+        assert!(paused_by_guard(true).contains("mesh-stage"));
+        assert!(paused_by_guard(true).contains("LARP_KEEP_MESH_PIPELINES=hold"));
+    }
+
+    /// With `LARP_KEEP_MESH_PIPELINES` unset ([`MeshKeep::Off`]) the keep
+    /// decision is, for every input, exactly what `Pending::make` decided
+    /// before the variable: the old expression is written out here. With
+    /// `hold` it adds exactly the mesh-stage pipelines that are not quad mask
+    /// variants, while the commit guard holds, to `resident` and `guarded`.
+    #[test]
+    fn the_keep_decision_is_unchanged_unless_mesh_keeping_is_on() {
+        let mut checked = 0;
+        for compute in [false, true] {
+            for meshes in [false, true] {
+                for quad in [false, true] {
+                    for world_flag in [false, true] {
+                        for commit_low in [false, true] {
+                            for keep_all in [false, true] {
+                                for drawn in [false, true] {
+                                    let base = if compute {
+                                        pending("compute", "c")
+                                    } else if meshes {
+                                        pending_of(&[("mesh", "m"), ("pixel", "p")])
+                                    } else {
+                                        pending_of(&[("vertex", "v"), ("pixel", "p")])
+                                    };
+                                    let p = if quad { Arc::new(Pending::quad_of(&base)) } else { base };
+                                    p.world.store(world_flag, Ordering::Relaxed);
+                                    let has_mesh = !compute && meshes;
+                                    assert_eq!(p.computes(), compute);
+                                    assert_eq!(p.meshes(), has_mesh);
+
+                                    // Before `LARP_KEEP_MESH_PIPELINES`, as `Pending::make` had it.
+                                    let old_drawn = !compute && drawn;
+                                    let old_quad = !compute && quad && !commit_low;
+                                    let old_world = !compute && world_flag && !commit_low;
+                                    let old_resident = compute || old_quad || keep_all || old_drawn || old_world;
+                                    let old_guarded = old_drawn || old_quad || old_world;
+
+                                    let what = format!(
+                                        "compute={compute} meshes={meshes} quad={quad} world={world_flag} \
+                                         commit_low={commit_low} keep_all={keep_all} drawn={drawn}"
+                                    );
+                                    let off = p.keep_decision(MeshKeep::Off, commit_low, keep_all, drawn);
+                                    let unchanged = KeepDecision {
+                                        compute,
+                                        resident: old_resident,
+                                        world: old_world,
+                                        mesh: false,
+                                        guarded: old_guarded,
+                                    };
+                                    assert_eq!(off, unchanged, "off: {what}");
+
+                                    let mesh = has_mesh && !quad && !commit_low;
+                                    let hold = p.keep_decision(MeshKeep::Hold, commit_low, keep_all, drawn);
+                                    let with_mesh = KeepDecision {
+                                        compute,
+                                        resident: old_resident || mesh,
+                                        world: old_world,
+                                        mesh,
+                                        guarded: old_guarded || mesh,
+                                    };
+                                    assert_eq!(hold, with_mesh, "hold: {what}");
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 128);
+    }
+
+    /// What a kept pipeline is counted in, and when the commit guard is
+    /// re-checked: only one that was made, every
+    /// [`DRAWN_COMMIT_CHECK_STRIDE`] kept, when a guarded retention kept it.
+    #[test]
+    fn a_kept_pipeline_is_counted_for_what_kept_it_when_it_was_made() {
+        let counters = [(); 4].map(|()| AtomicU64::new(0));
+        let [graphics, compute, world_load, mesh] = &counters;
+        let kept = KeptCounters { graphics, compute, world_load, mesh };
+        let counts = || counters.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let decision = |compute, world, mesh, guarded| KeepDecision {
+            compute,
+            resident: true,
+            world,
+            mesh,
+            guarded,
+        };
+
+        // Kept for `hold`: a graphics pipeline and a mesh-stage one.
+        assert!(!count_kept(decision(false, false, true, true), true, &kept));
+        assert_eq!(counts(), [1, 0, 0, 1]);
+        // Not made (kept as the answer): counted nowhere, the mesh count
+        // included, and no re-check.
+        assert!(!count_kept(decision(false, true, true, true), false, &kept));
+        assert_eq!(counts(), [1, 0, 0, 1]);
+        // Kept for the world's load.
+        assert!(!count_kept(decision(false, true, false, true), true, &kept));
+        assert_eq!(counts(), [2, 0, 1, 1]);
+        // A compute pipeline.
+        assert!(!count_kept(decision(true, false, false, false), true, &kept));
+        assert_eq!(counts(), [2, 1, 1, 1]);
+        // Kept for no guarded retention (every graphics pipeline kept):
+        // counted, never a re-check.
+        graphics.store(DRAWN_COMMIT_CHECK_STRIDE - 1, Ordering::Relaxed);
+        assert!(!count_kept(decision(false, false, false, false), true, &kept));
+        // The stride's mesh-stage pipeline re-checks the guard; the next
+        // does not, nor does one at the stride that was not made.
+        graphics.store(DRAWN_COMMIT_CHECK_STRIDE - 1, Ordering::Relaxed);
+        assert!(!count_kept(decision(false, false, true, true), false, &kept));
+        assert!(count_kept(decision(false, false, true, true), true, &kept));
+        assert!(!count_kept(decision(false, false, true, true), true, &kept));
+        assert_eq!(counts(), [DRAWN_COMMIT_CHECK_STRIDE + 1, 1, 1, 3]);
+    }
+
+    /// A pipeline of these stages and shader hashes ([`pending`] has one).
+    fn pending_of(stages: &[(&'static str, &str)]) -> Arc<Pending> {
+        let shaders = stages
+            .iter()
+            .map(|&(stage, name)| {
+                Arc::new(Shader {
+                    stage,
+                    hash: name.to_owned(),
+                    container: Default::default(),
+                    translated: OnceLock::new(),
+                    quad: OnceLock::new(),
+                })
+            })
+            .collect();
+        Arc::new(Pending::new(shaders, None))
+    }
+
+    /// With `LARP_KEEP_MESH_PIPELINES=hold` a pipeline with a mesh stage is
+    /// kept where it is made: not made only for its blob, so neither the
+    /// warm manifest nor `blobs::unless_on_disk` passes it over, and not
+    /// released. Off, or with the commit guard tripped, it is passed over
+    /// and released as without the switch. Vertex-stage, compute and quad
+    /// mask variant pipelines are never kept by it.
+    #[test]
+    fn a_mesh_pipeline_is_kept_in_hold_mode_and_never_passed_over() {
+        use super::super::manifest::{Mode, Warm, warm_decision};
+        let world_material = [("mesh", "m"), ("pixel", "p")];
+
+        // As `Pending::make` asks: no other reason to keep it.
+        let keep = |p: &Pending, mode, commit_low| p.keep_decision(mode, commit_low, false, false);
+        let p = pending_of(&world_material);
+        let decision = keep(&p, MeshKeep::Hold, false);
+        assert!(decision.mesh && decision.guarded);
+        let kept = decision.resident;
+        assert!(kept);
+        assert!(!p.needs_blob_only(kept));
+        for mode in [Mode::Off, Mode::On, Mode::Verify] {
+            assert_eq!(warm_decision(mode, p.needs_blob_only(kept), true, true), Warm::Normal, "{mode:?}");
+        }
+        // Described and created (from its blob, `unless_on_disk(false, ..)`):
+        // what was made comes back, with no release asked for.
+        let skip = warm_decision(Mode::On, p.needs_blob_only(kept), true, true) == Warm::Skip;
+        let made = warm_or_make(
+            skip,
+            || (Some("host pipeline"), false),
+            || panic!("not passed over, so no release here"),
+            || panic!("made once"),
+        );
+        assert_eq!(made, Some(Some("host pipeline")));
+        // `Pending::make` then keeps it.
+        assert!(!p.release_if_unasked(kept));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+
+        // Off (unset: as without the switch), or the commit guard tripped.
+        for (mode, commit_low) in [(MeshKeep::Off, false), (MeshKeep::Off, true), (MeshKeep::Hold, true)] {
+            let q = pending_of(&world_material);
+            let decision = keep(&q, mode, commit_low);
+            assert!(!decision.mesh && !decision.guarded, "{mode:?} commit_low={commit_low}");
+            let kept = decision.resident;
+            assert!(!kept, "{mode:?} commit_low={commit_low}");
+            assert!(q.needs_blob_only(kept));
+            assert_eq!(warm_decision(Mode::On, q.needs_blob_only(kept), true, true), Warm::Skip);
+            let made = warm_or_make(true, || panic!("undescribed"), || q.release_if_unasked(kept), || -> Option<&str> {
+                panic!("not made")
+            });
+            assert_eq!(made, None);
+            assert!(q.warmed.load(Ordering::Relaxed));
+        }
+
+        // Never by this switch: a quad mask variant (its shaders are its
+        // base's; `keeps_quad_variant` keeps it), a vertex-stage pipeline, a
+        // compute pipeline.
+        let quad = Pending::quad_of(&pending_of(&world_material));
+        assert!(quad.meshes());
+        assert!(!keep(&quad, MeshKeep::Hold, false).mesh);
+        for other in [pending_of(&[("vertex", "v"), ("pixel", "p")]), pending("compute", "c")] {
+            assert!(!other.meshes());
+            assert!(!keep(&other, MeshKeep::Hold, false).mesh);
+        }
     }
 
     #[test]
