@@ -1242,7 +1242,8 @@ impl Built {
 
 /// The report of `built`'s disagreement `why` ([`built_disagrees`]): a
 /// heading, then lines of what the list holds and where, its vectors'
-/// headers each on a line of its own ([`header_line`]).
+/// headers each on a line of its own ([`header_line`]), and the title's
+/// list that holds the draw state at `state` ([`crate::list::list_line`]).
 fn built_report(built: &Built, why: Disagreement, at: Option<usize>, from_before: bool, table: u64, state: usize) -> String {
     use std::fmt::Write;
     let (what, records, entries) = match why {
@@ -1285,6 +1286,8 @@ fn built_report(built: &Built, why: Disagreement, at: Option<usize>, from_before
         text.push('\n');
         text.push_str(&header_line(name, &format!("{address:#x}"), header, elem));
     }
+    text.push('\n');
+    text.push_str(&crate::list::list_line(state));
     let thread = std::thread::current();
     let _ = write!(text, "\n  thread: name={} id={:?}", thread.name().unwrap_or("none"), thread.id());
     text
@@ -8541,6 +8544,7 @@ mod tests {
         let heading = "descriptor table list: more records than entries (records=8 entries=7), found before the build's walk\n";
         assert!(report.starts_with(heading), "{report}");
         assert!(report.contains("\n  table=0x1000 from_before=false built_at=0x"), "{report}");
+        assert!(report.contains("\n  list: no live list made by the title holds 0x2000\n"), "{report}");
         assert!(report.lines().all(|line| line.len() < 200), "{report}");
     }
 

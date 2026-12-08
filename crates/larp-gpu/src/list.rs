@@ -136,6 +136,75 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// The source lines of its last four calls that took its host list
+    /// ([`host_list`], [`with_state`], [`with_recording`]), for reports of
+    /// damage found in it: the newest in the low 16 bits ([`ring_push`]).
+    /// A line is of the calling file, which is not kept. A relaxed load and
+    /// store per call: two threads at once may lose one.
+    calls: std::sync::atomic::AtomicU64,
+}
+
+/// The lists [`new_list`] made and not yet dropped, by address, each with
+/// its serial (the order they were made in, from 1): a report of damage
+/// found in a draw state finds by them the list that holds it
+/// ([`containing`]). A list leaves at its drop, under the lock, before its
+/// memory is freed.
+static LIVE: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+/// How many lists [`new_list`] made.
+static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `calls` ([`List::calls`]) with a call at source line `line` added.
+const fn ring_push(calls: u64, line: u32) -> u64 {
+    calls << 16 | (line & 0xffff) as u64
+}
+
+/// The source lines of the calls `calls` holds ([`List::calls`]), oldest
+/// first; 0: none yet.
+pub(crate) fn ring_lines(calls: u64) -> [u16; 4] {
+    [(calls >> 48) as u16, (calls >> 32) as u16, (calls >> 16) as u16, calls as u16]
+}
+
+/// A list found by an address inside it ([`containing`]).
+pub(crate) struct Found {
+    pub(crate) base: usize,
+    pub(crate) serial: u64,
+    /// Its [`List::calls`] (see [`ring_lines`]).
+    pub(crate) calls: u64,
+}
+
+impl Found {
+    /// A report's line naming it: its address, serial and last calls.
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "  list: at={:#x} serial={} last_calls={:?} (lines of the calling file, which is not kept; oldest first; 0: none)",
+            self.base,
+            self.serial,
+            ring_lines(self.calls)
+        )
+    }
+}
+
+/// The list [`new_list`] made, not yet dropped, whose bytes hold `address`
+/// (a draw state's, say), if any ([`LIVE`]).
+pub(crate) fn containing(address: usize) -> Option<Found> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let &(base, serial) = live.iter().find(|&&(base, _)| (base..base + size_of::<List>()).contains(&address))?;
+    // SAFETY: a list in `LIVE`, which it leaves at its drop under the lock
+    // held here, before its memory is freed: it is allocated until this
+    // returns. Of it only `calls` is read, an atomic, through a place with
+    // no reference to the list made.
+    let calls = unsafe { (*(&raw const (*(base as *const List)).calls)).load(Relaxed) };
+    Some(Found { base, serial, calls })
+}
+
+/// A report's line naming the list that holds `address` ([`containing`],
+/// [`Found::line`]), or saying that none does.
+pub(crate) fn list_line(address: usize) -> String {
+    match containing(address) {
+        Some(found) => found.line(),
+        None => format!("  list: no live list made by the title holds {address:#x}"),
+    }
 }
 
 #[derive(Default)]
@@ -153,6 +222,8 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
+        let address = std::ptr::from_ref(self) as usize;
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(base, _)| base != address);
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -167,7 +238,9 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU. The caller's line is kept with the list's last calls
+/// ([`List::calls`]).
+#[track_caller]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
@@ -211,13 +284,31 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU. The caller's
+/// line is kept with the list's last calls ([`List::calls`]).
+#[track_caller]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
-    // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let list = this.cast::<List>();
+    // SAFETY: the title passes one of our lists. Of it only its calls (an
+    // atomic) and its host list are referred to, through places with no
+    // reference to the whole list made.
+    unsafe {
+        note_call(&(*list).calls);
+        (*list).host.as_ref()
+    }
+}
+
+/// Keeps the caller's line with a list's last calls, `calls`
+/// ([`List::calls`]).
+#[track_caller]
+#[inline]
+fn note_call(calls: &std::sync::atomic::AtomicU64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let line = std::panic::Location::caller().line();
+    calls.store(ring_push(calls.load(Relaxed), line), Relaxed);
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -236,7 +327,9 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
-/// hooked call of the title records in the middle of the list (`crate::rt`).
+/// hooked call of the title records in the middle of the list (`crate::rt`). The
+/// caller's line is kept with the list's last calls ([`List::calls`]).
+#[track_caller]
 pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
@@ -252,6 +345,7 @@ pub(crate) fn with_recording<R>(
     }
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
+    note_call(&list.calls);
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
@@ -932,7 +1026,12 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        calls: std::sync::atomic::AtomicU64::new(0),
     });
+    let serial = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((std::ptr::from_ref::<List>(&list) as usize, serial));
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -2987,6 +3086,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -3019,6 +3119,53 @@ mod pix_table_tests {
         assert_eq!(newer[142], state::quad_mask as *const ());
         assert_eq!(newer[146], barrier_groups as *const ());
         assert_eq!(newer[148], allocate_upload as *const ());
+    }
+
+    /// A list keeps the lines of its last four calls, oldest first: those
+    /// through `host_list`, `with_state` and `with_recording` at their
+    /// callers' lines.
+    #[test]
+    fn ring_keeps_the_last_calls_in_order() {
+        use std::panic::Location;
+        use std::sync::atomic::Ordering::Relaxed;
+        let calls = (1..=6).fold(0, ring_push);
+        assert_eq!(ring_lines(calls), [3, 4, 5, 6]);
+        assert_eq!(ring_lines(ring_push(0, 7)), [0, 0, 0, 7]);
+        assert_eq!(ring_lines(ring_push(0, 0x1_0005)), [0, 0, 0, 5], "a line past 16 bits keeps its low bits");
+
+        let (host, _log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let (a, _) = (Location::caller().line(), host_list(this));
+        let (b, ()) = (Location::caller().line(), with_state(this, |_, _| {}));
+        let (c, _) = (Location::caller().line(), with_recording(this, |_, _| ()));
+        let (d, _) = (Location::caller().line(), host_list(this));
+        assert_eq!(ring_lines(list.calls.load(Relaxed)), [a, b, c, d].map(|line| line as u16));
+    }
+
+    /// A report finds a live list by an address inside it, with its serial
+    /// and its last calls, and names it on a line; past its end, or once
+    /// it is dropped, no list holds the address.
+    #[test]
+    fn live_lists_are_found_by_an_address_inside() {
+        use std::panic::Location;
+        let (host, _log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let (line, _) = (Location::caller().line() as u16, host_list(this));
+        let base = std::ptr::from_ref::<List>(&list) as usize;
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((base, 77));
+        let found = containing(base + offset_of!(List, state)).expect("a live list holds its state");
+        assert_eq!((found.base, found.serial, ring_lines(found.calls)), (base, 77, [0, 0, 0, line]));
+        let named = format!(
+            "  list: at={base:#x} serial=77 last_calls=[0, 0, 0, {line}] (lines of the calling file, which is not kept; oldest \
+             first; 0: none)"
+        );
+        assert_eq!(list_line(base + 8), named);
+        assert!(containing(base + size_of::<List>()).is_none(), "past the list's end");
+        drop(list);
+        assert!(containing(base).is_none(), "a dropped list leaves");
+        assert_eq!(list_line(base), format!("  list: no live list made by the title holds {base:#x}"));
     }
 
     #[test]
