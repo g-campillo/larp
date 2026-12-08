@@ -28,6 +28,25 @@ This checkout is our own fork of `larpcity/larp`. We build our own work on it an
 
 If something here seems to conflict with `AGENTS.md`, point it out instead of silently picking one.
 
+## Skills
+
+Project skills live in `.claude/skills/`. They are machine-local (listed in `.git/info/exclude`) and never pushed.
+
+- On every prompt, check each available skill against it before starting the work. If a skill has even a 1% chance of helping, invoke it with the Skill tool first. Don't skip one because the task looks simple or because you think you already know what it says.
+- Several skills can apply to one prompt: use every one that does, and invoke more as the work changes (for example, `verification-before-completion` once a fix is ready).
+- A skill's steps add to this file and `AGENTS.md`. If one seems to conflict with them, point it out instead of silently picking one.
+
+Where they usually apply here (examples, not limits):
+
+| Skill | When |
+|-------|------|
+| `systematic-debugging` | Any crash, device removal, test failure or odd `play.log` line, before proposing a fix. |
+| `git-bisect-debugging` | Anything that worked at an earlier commit or release, including after an upstream merge. |
+| `unsafe-checker` | Reading or changing `unsafe` code, D3D12/Win32 FFI or raw pointers (most of `larp-gpu` and `larp-hle`). |
+| `rust-sanitizers-miri` | Validating `unsafe` changes, or chasing memory corruption or data races. |
+| `windbg-*` | Crash dumps, TTD recordings, heap corruption or native exceptions. Use `windbg-diagnostic-method` with any of the others. |
+| `verification-before-completion` | Before saying anything is fixed or passing, and before every commit, push or PR. |
+
 ## Git setup
 
 | Remote     | Repository               | Use                                     |
