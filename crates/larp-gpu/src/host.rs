@@ -7820,6 +7820,116 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// The steps a submission sends ahead of its lists, each by its name:
+/// [`Host::sends_ahead_of_lists`] calls them, and only it decides their
+/// order. [`SubmitSends`] is [`Host::submit`]'s.
+trait SendsAheadOfLists {
+    /// What [`SendsAheadOfLists::copy_uploads`] gives back for
+    /// [`SendsAheadOfLists::readback_send`].
+    type Readback;
+    fn open_lock_objects(&mut self);
+    fn copy_uploads(&mut self) -> Vec<Self::Readback>;
+    fn signal_copies(&mut self);
+    fn texture_send(&mut self);
+    fn readback_send(&mut self, readbacks: Vec<Self::Readback>);
+}
+
+/// [`Host::submit`]'s steps ahead of its lists ([`SendsAheadOfLists`]):
+/// what they use of it.
+struct SubmitSends<'a> {
+    host: &'a Host,
+    runs: &'a [&'a HostList],
+    this_submission: u64,
+}
+
+impl SendsAheadOfLists for SubmitSends<'_> {
+    type Readback = crate::shadow::OwnedSend;
+
+    fn open_lock_objects(&mut self) {
+        // Buffer objects (`crate::bufobj`, diagnostics): the lists
+        // that used one while a write lock on it was open, against
+        // the lock now; and the check's sweep, once a frame. Ahead
+        // of the copy sends, which take the uploads this queues.
+        // An object a list used under an open write lock: the title
+        // wrote the bytes the list reads before it recorded the use,
+        // and the close that would send them up has not come or
+        // comes later. Its bytes as they are now go up ahead of this
+        // submission, as the console's GPU reads them when the list
+        // runs.
+        // Each object goes up once a submission however many of its
+        // lists used it: every upload lands ahead of all of them and
+        // reads the same title memory.
+        let mut sent_objects = std::collections::HashSet::new();
+        for l in self.runs.iter() {
+            // Diagnostics: the list's uses of textures against the title's
+            // barriers, in the order of submission.
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::submitted(l);
+            let used = l.take_open_uses();
+            for object in used.iter().filter(|o| o.in_class()) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                    continue;
+                }
+                crate::bufobj::lock_event(object);
+                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                    crate::bufobj::sent_at_submission(object.len as u64);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if !used.is_empty() {
+                crate::bufobj::submitting(used);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::bufobj::check::sweep();
+    }
+
+    fn copy_uploads(&mut self) -> Vec<crate::shadow::OwnedSend> {
+        // Pieces, taken buffers, buffer objects and the fed heap, to
+        // the copy queue. Readback objects' uploads come back, for
+        // the graphics queue after `texture_send`.
+        if crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.host.small_and_heap_send(self.this_submission)
+        } else {
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.host.pieces_send(self.this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            let readback_owned = if crate::shadow::owned_sends_waiting() {
+                self.host.small_send(self.this_submission)
+            } else {
+                Vec::new()
+            };
+            // The fed heap's copies (`crate::heapfeed`), whichever threads
+            // queued them: to the copy queue, and this submission's lists behind
+            // them where they are sent ([`Host::behind_copies`]).
+            if crate::heapfeed::queued() {
+                crate::heapfeed::send(self.host, self.this_submission);
+            }
+            readback_owned
+        }
+    }
+
+    fn signal_copies(&mut self) {
+        self.host.signal_copies();
+    }
+
+    fn texture_send(&mut self) {
+        // Textures of the title's events (`crate::texevents`): their copies
+        // ahead of this submission's lists, then the slots the events wrote.
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.host.texture_send(self.this_submission);
+    }
+
+    fn readback_send(&mut self, readback_owned: Vec<crate::shadow::OwnedSend>) {
+        // Readback objects stay on the graphics queue after
+        // `texture_send`, preserving their ordering relative to
+        // mip/texture uploads.
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        self.host.send_readback_owned(self.this_submission, readback_owned);
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8325,6 +8435,10 @@ impl Host {
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
+        // Until this submission has finished (it is counted started): the
+        // upload buffers of their own, retired together; an arena's piece is
+        // kept by its arena until then. The copies they go into are kept
+        // with the list ([`keep_small`]).
         for send in owned {
             if send.own_buffer() {
                 retired_bytes = retired_bytes.saturating_add(send.len as usize);
@@ -10549,6 +10663,35 @@ impl Host {
         send();
     }
 
+    /// A submission's sends ahead of its lists ([`Host::submit`]), in this
+    /// order, the one place it is set ([`SendsAheadOfLists`]):
+    /// 1. `open_lock_objects`: the buffer objects its lists used under an
+    ///    open write lock queue their bytes, for the copy sends to take.
+    /// 2. `copy_uploads`: everything of it that goes to the copy queue
+    ///    (pieces, taken buffers, buffer objects, the fed heap). It gives
+    ///    back the readback objects' uploads, which stay on the graphics
+    ///    queue. The copy queue starts on what this sends at once, so it
+    ///    runs while the CPU does the rest of the submission: that overlap
+    ///    comes from sending here, ahead of `texture_send`.
+    /// 3. `signal_copies`: the copy queue's fence behind all of those. The
+    ///    lists go behind that fence where they are sent
+    ///    ([`Host::behind_copies`], which signals it then if nothing has);
+    ///    signalled here, it may have been reached by then, and no wait is
+    ///    queued. `texture_send` sends nothing to the copy queue, so this
+    ///    one signal covers all of its copies.
+    /// 4. `texture_send`: the title's texture events, on the graphics queue.
+    /// 5. `readback_send`, only if there are any: the readback objects'
+    ///    uploads, on the graphics queue behind the textures'.
+    fn sends_ahead_of_lists<S: SendsAheadOfLists>(steps: &mut S) {
+        steps.open_lock_objects();
+        let readbacks = steps.copy_uploads();
+        steps.signal_copies();
+        steps.texture_send();
+        if !readbacks.is_empty() {
+            steps.readback_send(readbacks);
+        }
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -11240,72 +11383,16 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        // Buffer objects (`crate::bufobj`, diagnostics): flush any object a list
-        // used under an open write lock BEFORE kicking off the copy queue so
-        // `small_and_heap_send` (and the non-batched copy paths) can submit and
-        // signal all buffer/piece/heap uploads ahead of `texture_send`,
-        // overlapping copy-queue PCIe DMA with `texture_send`'s CPU & graphics
-        // work instead of serializing graphics behind a late copy fence.
-        let mut sent_objects = std::collections::HashSet::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::bufobj::check::sweep();
-        // Pieces, taken buffers, buffer objects, and the fed heap: kick off all
-        // COPY-queue uploads and signal the copy fence BEFORE `texture_send` so
-        // PCIe transfers run concurrently with `texture_send`, `sparse`,
-        // `card_before`, and `Touch::of`. Any GRAPHICS-queue readback uploads
-        // are returned and submitted after `texture_send` so mip/texture
-        // uploads keep their original graphics-queue ordering.
-        let readback_owned = if crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.small_and_heap_send(this_submission)
-        } else {
-            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            let readback_owned = if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission)
-            } else {
-                Vec::new()
-            };
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
-            readback_owned
-        };
-        self.signal_copies();
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
-        // Readback objects stay on the GRAPHICS queue after `texture_send`,
-        // preserving their original ordering relative to mip/texture uploads.
-        if !readback_owned.is_empty() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.send_readback_owned(this_submission, readback_owned);
-        }
+        // The sends ahead of this submission's lists, each step by its name
+        // ([`SubmitSends`]) and in the order [`Host::sends_ahead_of_lists`]
+        // sets (and its test pins): the copy queue's uploads are sent
+        // before `texture_send`, so the copy queue runs them while the CPU
+        // does `texture_send`, `sparse`, `card_before` and `Touch::of`.
+        Self::sends_ahead_of_lists(&mut SubmitSends {
+            host: self,
+            runs,
+            this_submission,
+        });
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -19042,6 +19129,64 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(
             operations(false),
             ["mark graphics send", "update tile mappings"]
+        );
+    }
+
+    #[test]
+    fn copy_uploads_and_fence_signal_go_ahead_of_texture_send() {
+        struct Recorder {
+            readbacks: Vec<u32>,
+            calls: Vec<&'static str>,
+            sent_readbacks: Option<Vec<u32>>,
+        }
+        impl SendsAheadOfLists for Recorder {
+            type Readback = u32;
+            fn open_lock_objects(&mut self) {
+                self.calls.push("open-lock objects");
+            }
+            fn copy_uploads(&mut self) -> Vec<u32> {
+                self.calls.push("copy uploads");
+                std::mem::take(&mut self.readbacks)
+            }
+            fn signal_copies(&mut self) {
+                self.calls.push("signal copies");
+            }
+            fn texture_send(&mut self) {
+                self.calls.push("texture send");
+            }
+            fn readback_send(&mut self, readbacks: Vec<u32>) {
+                self.calls.push("readback send");
+                self.sent_readbacks = Some(readbacks);
+            }
+        }
+        let operations = |readbacks: Vec<u32>| {
+            let mut recorder = Recorder {
+                readbacks,
+                calls: Vec::new(),
+                sent_readbacks: None,
+            };
+            Host::sends_ahead_of_lists(&mut recorder);
+            (recorder.calls, recorder.sent_readbacks)
+        };
+        assert_eq!(
+            operations(vec![7, 9]),
+            (
+                vec![
+                    "open-lock objects",
+                    "copy uploads",
+                    "signal copies",
+                    "texture send",
+                    "readback send",
+                ],
+                Some(vec![7, 9]),
+            )
+        );
+        assert_eq!(
+            operations(Vec::new()),
+            (
+                vec!["open-lock objects", "copy uploads", "signal copies", "texture send"],
+                None,
+            )
         );
     }
 
