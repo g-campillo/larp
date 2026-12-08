@@ -101,6 +101,12 @@ git push origin personal
 - If `--ff-only` fails, `main` has picked up a stray commit. Move it to `personal` and ask before resetting `main` to `upstream/main`.
 - If a topic branch is in progress, rebase it onto the updated `personal` afterwards.
 
+## Running the game
+
+- `.local\play.cmd` builds `target\release\larp.exe` and starts the game with it. It uses a release package's `Larp\` folder for `game-dir.txt`, `options.ini`, `bin\dlss`, `bin\fsr`, `bin\D3D12`, `cache\` and `data\`. The package's path is at the top of `.local\play.ps1`. `.local\` is machine-local and never pushed.
+- Each run writes its own log, `.local\logs\play-<date>-<time>.log`. Crashes go to the package's `data\7952987A\crashes.log`.
+- `LARP_*` variables set in the shell before `play.cmd` are passed through. The package's own `series-x.cmd` / `series-s.cmd` clear them.
+
 ## Our rules
 
 - Never commit to `main`.
