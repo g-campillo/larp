@@ -103,9 +103,9 @@ git push origin personal
 
 ## Running the game
 
-- `.local\play.cmd` builds `target\release\larp.exe` and starts the game with it. A release package's `Larp\` folder supplies `game-dir.txt`, `options.ini`, `bin\dlss`, `bin\fsr` and `bin\D3D12`; its path is at the top of `.local\play.ps1`. `.local\` is machine-local and never pushed.
-- What the game writes goes to a runtime folder outside the repository, apart from the release's own: the shader cache in `cache\`, saves, settings and `crashes.log` in `data\7952987A\`, and one log per run in `logs\play-<date>-<time>.log`. Its path is the `$runtime` line in `.local\play.ps1`. It can't be inside the repository: `larp.exe` refuses a cache or data folder in its source tree, so game-derived data never lands in the repo.
-- `LARP_*` variables set in the shell before `play.cmd` are passed through. The package's own `series-x.cmd` / `series-s.cmd` clear them.
+- `.local\play.cmd` builds `target\release\larp.exe` and starts the game with it. `.local\` is machine-local and never pushed. The game's path and the runtime folder's are the `$game` and `$runtime` lines in `.local\play.ps1`.
+- The runtime folder is outside the repository and holds everything else. `options.ini` has the frame rate and stream budget, and `bin\` the files the repository can't hold (`dlss`, `fsr`, `D3D12`, `streamline`; the first three come from a release's FULL zip). What the game writes goes there too: the shader cache in `cache\`, saves, settings and `crashes.log` in `data\7952987A\`, and one log per run in `logs\play-<date>-<time>.log`. It can't be inside the repository: `larp.exe` refuses a cache or data folder in its source tree, so game-derived data never lands in the repo.
+- `LARP_*` variables set in the shell before `play.cmd` are passed through. A release package's own `series-x.cmd` / `series-s.cmd` clear them.
 
 ## Our rules
 
