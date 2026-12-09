@@ -6240,6 +6240,11 @@ impl State {
                     count,
                     "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
                 );
+                // What the list held, in full, before it is built whole
+                // ([`built_disagrees`]).
+                if let Err(why) = built.agrees() {
+                    built_disagrees(built, why, None, from_before, table, std::ptr::from_ref::<State>(self) as usize);
+                }
             }
             let from_before = from_before
                 && count == built.count
@@ -6253,12 +6258,9 @@ impl State {
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
-            // A record for each entry, as every build leaves them
-            // ([`Built::agrees`]); else said ([`built_disagrees`]).
+            // (A record for each entry from here: a list short of one is
+            // built whole above.)
             let order = vec_order();
-            if let Err(why) = built.agrees() {
-                built_disagrees(built, why, None, from_before, table, std::ptr::from_ref::<State>(self) as usize);
-            }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
