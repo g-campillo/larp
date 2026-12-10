@@ -168,12 +168,9 @@ impl Pending {
         };
         // Whether it is kept resident, and for what ([`Pending::keep_decision`]).
         let keep_drawn = !self.computes() && keep_drawn_pipeline(&self.key);
-        let keep = self.keep_decision(
-            mesh_keep(),
-            DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
-            keep_graphics_pipelines(),
-            keep_drawn,
-        );
+        // Loading draw history for the first time can publish a commit pause.
+        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+        let keep = self.keep_decision(mesh_keep(), commit_low, keep_graphics_pipelines(), keep_drawn);
         let keep_resident = keep.resident;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -231,16 +228,19 @@ impl Pending {
             done.notify_all();
             return;
         };
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        // A worker or the progress thread can pause retention while the driver builds.
+        // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
+        let keep_finished = keep.always
+            || (made.is_some()
+                && retain_built_graphics(keep.guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+        if made.is_none() || !self.release_if_unasked(keep_finished) {
             let counters = KeptCounters {
                 graphics: &KEPT_FOR_DRAWS,
                 compute: &KEPT_COMPUTE,
                 world_load: &WORLD_LOAD_KEPT,
                 mesh: &MESH_KEPT,
             };
-            if count_kept(keep, made.is_some(), &counters) {
-                refresh_drawn_commit_guard();
-            }
+            count_kept(keep, made.is_some(), keep_finished, &counters);
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -346,12 +346,17 @@ impl Pending {
         // kept as one, above.
         let wanted = mesh_mode == MeshKeep::Hold && self.base.is_none() && self.meshes();
         let mesh = !compute && kept_under_commit_guard(wanted, commit_low);
+        let always = compute || keep_all;
+        let guarded = keep_drawn || quad || world || mesh;
         KeepDecision {
             compute,
-            resident: compute || quad || keep_all || keep_drawn || world || mesh,
+            always,
+            // `keep_drawn` was decided before `commit_low` was read, and
+            // loading the draw history can publish a pause in between.
+            resident: always || kept_under_commit_guard(guarded, commit_low),
             world,
             mesh,
-            guarded: keep_drawn || quad || world || mesh,
+            guarded,
         }
     }
 
@@ -471,6 +476,7 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
+static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -492,6 +498,24 @@ fn keep_drawn_pipelines_enabled() -> bool {
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+/// Count only candidates subject to the commit guard. An ordinary draw on every
+/// stride boundary of the overall graphics counter used to suppress every sample.
+fn retain_built_graphics(
+    guarded: bool,
+    builds: &AtomicU64,
+    low: &AtomicBool,
+    refresh: impl FnOnce(),
+) -> bool {
+    if !guarded || low.load(Ordering::Relaxed) {
+        return false;
+    }
+    let previous = builds.fetch_add(1, Ordering::Relaxed);
+    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
+        refresh();
+    }
+    !low.load(Ordering::Relaxed)
 }
 
 fn refresh_drawn_commit_guard() {
@@ -608,6 +632,9 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 struct KeepDecision {
     /// A compute pipeline: always kept, counted in [`KEPT_COMPUTE`].
     compute: bool,
+    /// Kept whatever the commit guard says: a compute pipeline, or every
+    /// graphics pipeline is kept.
+    always: bool,
     /// Kept resident: not made only for its blob, so neither passed over
     /// for it nor released.
     resident: bool,
@@ -616,9 +643,9 @@ struct KeepDecision {
     world: bool,
     /// Kept for `LARP_KEEP_MESH_PIPELINES=hold`, counted in [`MESH_KEPT`].
     mesh: bool,
-    /// Kept by a retention under the commit guard (drawn, quad mask
-    /// variant, world's load, mesh stage): counting it may re-check the
-    /// guard ([`count_kept`]).
+    /// Wanted by a retention under the commit guard (drawn, quad mask
+    /// variant, world's load, mesh stage): once built, the guard is asked
+    /// again whether it stays ([`retain_built_graphics`]).
     guarded: bool,
 }
 
@@ -633,23 +660,21 @@ struct KeptCounters<'a> {
 
 /// Counts a pipeline [`Pending::make`] kept (`made`: it was made; one that
 /// could not be made is kept as the answer and counted nowhere) for what
-/// `keep` says it was kept for, and says whether the commit guard is due
-/// its re-check ([`refresh_drawn_commit_guard`]): every
-/// [`DRAWN_COMMIT_CHECK_STRIDE`] kept, when a retention under the guard kept
-/// this one. The graphics or compute count is added first and the mesh
-/// count last, with `Release`, so [`Totals::now`], reading the mesh count
-/// first with `Acquire`, never sees more mesh-stage pipelines kept than
-/// graphics ones.
-fn count_kept(keep: KeepDecision, made: bool, counters: &KeptCounters) -> bool {
+/// `keep` says it was kept for. `retained`: its retention still held once
+/// it was built ([`retain_built_graphics`]); one a draw asked for while the
+/// guard paused its retention is counted as a graphics pipeline only. The
+/// graphics or compute count is added first and the mesh count last, with
+/// `Release`, so [`Totals::now`], reading the mesh count first with
+/// `Acquire`, never sees more mesh-stage pipelines kept than graphics ones.
+fn count_kept(keep: KeepDecision, made: bool, retained: bool, counters: &KeptCounters) {
     let kept = if keep.compute { counters.compute } else { counters.graphics };
-    let prev = kept.fetch_add(u64::from(made), Ordering::Relaxed);
-    if keep.world && made {
+    kept.fetch_add(u64::from(made), Ordering::Relaxed);
+    if keep.world && retained && made {
         counters.world_load.fetch_add(1, Ordering::Relaxed);
     }
-    if keep.mesh && made {
+    if keep.mesh && retained && made {
         counters.mesh.fetch_add(1, Ordering::Release);
     }
-    keep.guarded && made && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
@@ -3301,6 +3326,28 @@ mod tests {
     }
 
     #[test]
+    fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
+        let builds = AtomicU64::new(0);
+        let low = AtomicBool::new(false);
+        // Guarded builds take the odd slots, ordinary draws all even slots.
+        // The last guarded completion samples low headroom before retaining its PSO.
+        for i in 1..=DRAWN_COMMIT_CHECK_STRIDE {
+            let keep = retain_built_graphics(true, &builds, &low, || low.store(true, Ordering::Relaxed));
+            assert_eq!(keep, i < DRAWN_COMMIT_CHECK_STRIDE);
+            assert!(!retain_built_graphics(false, &builds, &low, || panic!("ordinary draw sampled")));
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), DRAWN_COMMIT_CHECK_STRIDE);
+
+        // A second speculative build already in flight sees the pause at completion.
+        let keep = retain_built_graphics(true, &builds, &low, || panic!("already paused"));
+        let unasked = pending("pixel", "background");
+        assert!(unasked.release_if_unasked(keep));
+        let demanded = pending("pixel", "a draw asked during the build");
+        demanded.asked.store(1, Ordering::Relaxed);
+        assert!(!demanded.release_if_unasked(keep));
+    }
+
+    #[test]
     fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
         assert!(parse_keep_drawn_pipelines(None));
         assert!(parse_keep_drawn_pipelines(Some("")));
@@ -3882,8 +3929,8 @@ mod tests {
     }
 
     /// With `LARP_KEEP_MESH_PIPELINES` unset ([`MeshKeep::Off`]) the keep
-    /// decision is, for every input, exactly what `Pending::make` decided
-    /// before the variable: the old expression is written out here. With
+    /// decision is, for every input, exactly what upstream's `Pending::make`
+    /// decides without the variable: its expression is written out here. With
     /// `hold` it adds exactly the mesh-stage pipelines that are not quad mask
     /// variants, while the commit guard holds, to `resident` and `guarded`.
     #[test]
@@ -3909,12 +3956,13 @@ mod tests {
                                     assert_eq!(p.computes(), compute);
                                     assert_eq!(p.meshes(), has_mesh);
 
-                                    // Before `LARP_KEEP_MESH_PIPELINES`, as `Pending::make` had it.
+                                    // Without `LARP_KEEP_MESH_PIPELINES`, as upstream's `Pending::make` has it.
                                     let old_drawn = !compute && drawn;
                                     let old_quad = !compute && quad && !commit_low;
                                     let old_world = !compute && world_flag && !commit_low;
-                                    let old_resident = compute || old_quad || keep_all || old_drawn || old_world;
+                                    let old_always = compute || keep_all;
                                     let old_guarded = old_drawn || old_quad || old_world;
+                                    let old_resident = old_always || (old_guarded && !commit_low);
 
                                     let what = format!(
                                         "compute={compute} meshes={meshes} quad={quad} world={world_flag} \
@@ -3923,6 +3971,7 @@ mod tests {
                                     let off = p.keep_decision(MeshKeep::Off, commit_low, keep_all, drawn);
                                     let unchanged = KeepDecision {
                                         compute,
+                                        always: old_always,
                                         resident: old_resident,
                                         world: old_world,
                                         mesh: false,
@@ -3934,6 +3983,7 @@ mod tests {
                                     let hold = p.keep_decision(MeshKeep::Hold, commit_low, keep_all, drawn);
                                     let with_mesh = KeepDecision {
                                         compute,
+                                        always: old_always,
                                         resident: old_resident || mesh,
                                         world: old_world,
                                         mesh,
@@ -3951,9 +4001,10 @@ mod tests {
         assert_eq!(checked, 128);
     }
 
-    /// What a kept pipeline is counted in, and when the commit guard is
-    /// re-checked: only one that was made, every
-    /// [`DRAWN_COMMIT_CHECK_STRIDE`] kept, when a guarded retention kept it.
+    /// What a kept pipeline is counted in: only one that was made, and for
+    /// the world's load or `hold` only while that retention still held once
+    /// it was built. (When the commit guard is sampled is
+    /// [`retain_built_graphics`]'s, tested with it.)
     #[test]
     fn a_kept_pipeline_is_counted_for_what_kept_it_when_it_was_made() {
         let counters = [(); 4].map(|()| AtomicU64::new(0));
@@ -3962,6 +4013,7 @@ mod tests {
         let counts = || counters.each_ref().map(|c| c.load(Ordering::Relaxed));
         let decision = |compute, world, mesh, guarded| KeepDecision {
             compute,
+            always: compute,
             resident: true,
             world,
             mesh,
@@ -3969,29 +4021,48 @@ mod tests {
         };
 
         // Kept for `hold`: a graphics pipeline and a mesh-stage one.
-        assert!(!count_kept(decision(false, false, true, true), true, &kept));
+        count_kept(decision(false, false, true, true), true, true, &kept);
         assert_eq!(counts(), [1, 0, 0, 1]);
         // Not made (kept as the answer): counted nowhere, the mesh count
-        // included, and no re-check.
-        assert!(!count_kept(decision(false, true, true, true), false, &kept));
+        // included.
+        count_kept(decision(false, true, true, true), false, true, &kept);
         assert_eq!(counts(), [1, 0, 0, 1]);
         // Kept for the world's load.
-        assert!(!count_kept(decision(false, true, false, true), true, &kept));
+        count_kept(decision(false, true, false, true), true, true, &kept);
         assert_eq!(counts(), [2, 0, 1, 1]);
         // A compute pipeline.
-        assert!(!count_kept(decision(true, false, false, false), true, &kept));
+        count_kept(decision(true, false, false, false), true, true, &kept);
         assert_eq!(counts(), [2, 1, 1, 1]);
-        // Kept for no guarded retention (every graphics pipeline kept):
-        // counted, never a re-check.
-        graphics.store(DRAWN_COMMIT_CHECK_STRIDE - 1, Ordering::Relaxed);
-        assert!(!count_kept(decision(false, false, false, false), true, &kept));
-        // The stride's mesh-stage pipeline re-checks the guard; the next
-        // does not, nor does one at the stride that was not made.
-        graphics.store(DRAWN_COMMIT_CHECK_STRIDE - 1, Ordering::Relaxed);
-        assert!(!count_kept(decision(false, false, true, true), false, &kept));
-        assert!(count_kept(decision(false, false, true, true), true, &kept));
-        assert!(!count_kept(decision(false, false, true, true), true, &kept));
-        assert_eq!(counts(), [DRAWN_COMMIT_CHECK_STRIDE + 1, 1, 1, 3]);
+        // Kept for no guarded retention (every graphics pipeline kept).
+        count_kept(decision(false, false, false, false), true, true, &kept);
+        assert_eq!(counts(), [3, 1, 1, 1]);
+        // The guard paused its retention while it was built and a draw had
+        // asked for it meanwhile: a graphics pipeline kept for that draw,
+        // not for the world's load or `hold`.
+        count_kept(decision(false, true, true, true), true, false, &kept);
+        assert_eq!(counts(), [4, 1, 1, 1]);
+    }
+
+    /// With `hold`, a mesh-stage pipeline's retention goes through the same
+    /// sampling as the other guarded ones once it is built
+    /// ([`retain_built_graphics`]): the stride's build samples the guard,
+    /// and one finished after the pause is released unless a draw asked.
+    #[test]
+    fn a_built_mesh_pipeline_samples_the_commit_guard_and_honors_a_pause() {
+        let p = pending_of(&[("mesh", "m"), ("pixel", "p")]);
+        let keep = p.keep_decision(MeshKeep::Hold, false, false, false);
+        assert!(keep.guarded && !keep.always);
+        let builds = AtomicU64::new(DRAWN_COMMIT_CHECK_STRIDE - 2);
+        let low = AtomicBool::new(false);
+        // Not the stride's build: kept without a sample.
+        assert!(retain_built_graphics(keep.guarded, &builds, &low, || panic!("not the stride's")));
+        // The stride's build samples; headroom is low, so it is not retained.
+        let retained = retain_built_graphics(keep.guarded, &builds, &low, || low.store(true, Ordering::Relaxed));
+        assert!(!retained);
+        assert!(p.release_if_unasked(keep.always || retained));
+        // Every graphics pipeline kept: no sample, kept whatever the guard says.
+        let all = p.keep_decision(MeshKeep::Hold, false, true, false);
+        assert!(all.always && all.resident);
     }
 
     /// A pipeline of these stages and shader hashes ([`pending`] has one).
