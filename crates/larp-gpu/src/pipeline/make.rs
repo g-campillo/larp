@@ -4087,8 +4087,28 @@ mod tests {
         assert_eq!(after.long_waits - before.long_waits, 3);
         assert_eq!(after.kept_for_draws - before.kept_for_draws, 5);
         assert_eq!(after.mesh_kept - before.mesh_kept, 2);
-        assert!(after.blocked_ms - before.blocked_ms >= 18.0, "{before:?} {after:?}");
-        assert!(after.blocked_in_play_ms - before.blocked_in_play_ms >= 7.0, "{before:?} {after:?}");
+        assert!(step_us(before.blocked_ms, after.blocked_ms) >= 18_000, "{before:?} {after:?}");
+        assert!(step_us(before.blocked_in_play_ms, after.blocked_in_play_ms) >= 7_000, "{before:?} {after:?}");
+    }
+
+    /// The whole microseconds between two of [`Totals`]' times, which are
+    /// its counters' microseconds in ms as `f64`: each is rounded back to
+    /// its microseconds first, so the difference is the counters'.
+    fn step_us(before_ms: f64, after_ms: f64) -> u64 {
+        let us = |ms: f64| (ms * 1e3).round() as u64;
+        us(after_ms) - us(before_ms)
+    }
+
+    /// The counters hold whole microseconds; as `f64` ms their difference
+    /// does not: 38.032 - 20.032 is just under 18.0, which failed
+    /// [`the_totals_read_their_counters`] whenever another test had blocked
+    /// for such a time first.
+    #[test]
+    fn a_step_of_the_totals_time_is_whole_microseconds() {
+        assert_eq!(step_us(20.032, 38.032), 18_000);
+        assert_eq!(step_us(0.0, 18.0), 18_000);
+        assert_eq!(step_us(0.3, 7.3), 7_000);
+        assert_eq!(step_us(5.0, 5.0), 0);
     }
 
     #[test]
